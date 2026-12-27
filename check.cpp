@@ -1,6 +1,6 @@
 #include "touch.hpp"
 #include <cstdio>
-int main(int argc, char **) {
+int main(int argc, char **argv) {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     auto c = cache();
     printf("cache=%d\n", !!c);
@@ -95,7 +95,9 @@ int main(int argc, char **) {
     if (argc < 2)
         return 0;
     HWND w = CreateWindow(L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
-    if (!padSink(w))
+    bool screen = !strcmp(argv[1], "screen");
+    RAWINPUTDEVICE dev{13, 4, RIDEV_INPUTSINK, w};
+    if (screen ? !RegisterRawInputDevices(&dev, 1, sizeof dev) : !padSink(w))
         return 5;
     Pad pad;
     MSG msg{};
@@ -104,7 +106,12 @@ int main(int argc, char **) {
         if (msg.message == WM_TIMER)
             break;
         if (msg.message == WM_INPUT)
-            pad.read(msg.lParam, [](int, float, float, unsigned) {});
+            pad.read(msg.lParam, [&](int, float, float, unsigned) {
+                if (screen && (pad.reports == 1 || pad.reports % 20 == 0)) {
+                    printf("%u reports, 3=%u 4=%u\n", pad.reports, pad.three, pad.four);
+                    fflush(stdout);
+                }
+            });
         DispatchMessage(&msg);
     }
     printf("120s background reports=%u three=%u four=%u\n", pad.reports, pad.three, pad.four);

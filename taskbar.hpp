@@ -11,7 +11,7 @@ struct TaskButton {
         return tray && PtInRect(&bounds, pt) && GetWindowRect(tray, &now) && EqualRect(&now, &bar) &&
                GetAncestor(WindowFromPoint(pt), GA_ROOT) == tray;
     }
-    static TaskButton findButton(IUIAutomation *u, HWND h) {
+    static TaskButton findButton(IUIAutomation *u, HWND h, IUIAutomationTogglePattern **toggle = nullptr) {
         TaskButton out{};
         winrt::com_ptr<IUIAutomationElement> root, button;
         winrt::com_ptr<IUIAutomationCondition> match;
@@ -25,6 +25,8 @@ struct TaskButton {
             SUCCEEDED(button->get_CurrentBoundingRectangle(&out.bounds)) && !IsRectEmpty(&out.bounds) &&
             GetWindowRect(h, &out.bar))
             out.tray = h;
+        if (toggle && out.tray)
+            button->GetCurrentPatternAs(UIA_TogglePatternId, IID_PPV_ARGS(toggle));
         return out;
     }
 };
@@ -32,17 +34,36 @@ using Buttons = std::vector<TaskButton>;
 inline std::atomic<std::shared_ptr<Buttons>> buttons;
 inline std::atomic<HWND> buttonOwner{};
 inline constexpr UINT ButtonRefresh = WM_APP + 90;
+inline HANDLE shellWake{};
+inline constexpr UINT shellEntered = WM_APP + 125;
+inline bool nativeOverview(HWND h) {
+    if (!h || GetForegroundWindow() != h || !IsWindowVisible(h))
+        return false;
+    DWORD pid{}, shellPid{};
+    GetWindowThreadProcessId(h, &pid);
+    GetWindowThreadProcessId(GetShellWindow(), &shellPid);
+    if (!pid || pid != shellPid)
+        return false;
+    wchar_t cls[100]{}, title[120]{};
+    GetClassName(h, cls, 100);
+    GetWindowText(h, title, 120);
+    return !wcscmp(cls, L"XamlExplorerHostIslandWindow") &&
+           (!wcscmp(title, L"任务视图") || !wcscmp(title, L"工作檢視") || !_wcsicmp(title, L"Task View"));
+}
 inline void watchButtons(HANDLE stop) {
     winrt::init_apartment();
     winrt::com_ptr<IUIAutomation> u;
     if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(u.put()))))
         return;
+    HANDLE events[]{stop, shellWake};
+    winrt::com_ptr<IUIAutomationTogglePattern> toggle;
     do {
         auto list = std::make_shared<Buttons>();
         for (auto name : {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"}) {
             HWND bar = nullptr;
             while ((bar = FindWindowEx(nullptr, bar, name, nullptr))) {
-                auto button = TaskButton::findButton(u.get(), bar);
+                auto button = TaskButton::findButton(
+                    u.get(), bar, !wcscmp(name, L"Shell_TrayWnd") ? toggle.put() : nullptr);
                 if (button.tray)
                     list->push_back(button);
             }
@@ -50,7 +71,33 @@ inline void watchButtons(HANDLE stop) {
         buttons.store(list);
         if (auto window = buttonOwner.load())
             PostMessage(window, ButtonRefresh, 0, 0);
-    } while (WaitForSingleObject(stop, 1800) == WAIT_TIMEOUT);
+        auto reason = WaitForMultipleObjects(shellWake ? 2 : 1, events, FALSE, 1800);
+        if (reason == WAIT_OBJECT_0 + 1 && toggle) {
+            HWND h = GetForegroundWindow();
+            for (int i = 0; i < 10 && nativeOverview(h); ++i) {
+                ToggleState state{};
+                if (SUCCEEDED(toggle->get_CurrentToggleState(&state)) && state == ToggleState_On &&
+                    nativeOverview(h)) {
+                    if (SUCCEEDED(toggle->Toggle())) {
+                        for (int j = 0; j < 48; ++j) {
+                            if (WaitForSingleObject(stop, 8) == WAIT_OBJECT_0)
+                                return;
+                            if (!nativeOverview(h) && SUCCEEDED(toggle->get_CurrentToggleState(&state)) &&
+                                state == ToggleState_Off) {
+                                if (auto owner = buttonOwner.load())
+                                    PostMessage(owner, shellEntered, 0, 0);
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+                if (WaitForSingleObject(stop, 10) == WAIT_OBJECT_0)
+                    return;
+            }
+        } else if (reason != WAIT_TIMEOUT && reason != WAIT_OBJECT_0 + 1)
+            return;
+    } while (true);
 }
 
 // This non-activating hit surface is restricted to UIA's TaskViewButton bounds.

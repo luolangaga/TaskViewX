@@ -15,6 +15,114 @@ int main(int argc, char **argv) {
     if (!host || FAILED(v.shell.connect()) || FAILED(v.shell.sync()) ||
         (argc == 1 && v.shell.spaces.size() < 2))
         return 1;
+    if (argc == 2 && std::string(argv[1]) == "insert") {
+        v.warm();
+        v.open(false, true);
+        v.style.desktop = 1;
+        v.progress = {1, 0, 1};
+        v.frame();
+        auto before = v.shell.ids;
+        auto original = v.shell.spaces[v.shell.current];
+        if (v.tabs.size() != before.size() + 1)
+            return 124;
+        auto b = v.tabs.back();
+        auto xy = MAKELPARAM(int(b.x + b.w * .5f), int(b.y + b.h * .5f));
+        SendMessage(host, WM_LBUTTONDOWN, MK_LBUTTON, xy);
+        SendMessage(host, WM_LBUTTONUP, 0, xy);
+        int count = 0;
+        while (v.queued && count < 110) {
+            Sleep(4);
+            v.frame();
+            ++count;
+        }
+        auto it = std::find(v.shell.ids.begin(), v.shell.ids.end(), v.newDesk);
+        if (it == v.shell.ids.end() || std::find(before.begin(), before.end(), v.newDesk) != before.end())
+            return 125;
+        auto added = v.shell.spaces[it - v.shell.ids.begin()];
+        bool complete = v.insertion == 1 && v.tabs.size() == before.size() + 2;
+        v.hide();
+        auto hr = v.shell.m->Remove(added.get(), original.get());
+        v.shell.sync();
+        printf("insertFrames=%d settled=%d removed=%08lx originalList=%d\n", count, complete, hr,
+               v.shell.ids == before);
+        return complete && count > 2 && v.shell.ids == before ? 0 : 126;
+    }
+    if (argc == 2 && std::string(argv[1]) == "groups") {
+        for (bool alt : {false, true}) {
+            v.warm();
+            v.open(alt, true);
+            v.style.grouped = true;
+            v.layout(false);
+            v.progress = {1, 0, 1};
+            v.frame();
+            if(v.groups.empty()){
+ auto mon=MonitorFromWindow(host,MONITOR_DEFAULTTOPRIMARY);
+ std::vector<Overview::Tile> pair{{mon,{0,0,.5f,1}},{mon,{.5f,0,.5f,1}}};
+ if(!v.completeTiles(pair))return 132;
+ pair.pop_back();
+ if(v.completeTiles(pair)||v.shown.size()!=v.items.size())return 133;
+ printf("alt=%d no complete live set, individual windows=%zu; synthetic pair and single PASS\n",alt,v.shown.size());
+ v.hide();
+ continue;
+ }
+            int count = 0;
+            for (auto &g : v.groups)
+                if (g.count > 1) {
+                    printf("snap=%d ", g.count);
+                    if (g.count == 2 && g.tiles[0].rect.h > .98f && g.tiles[1].rect.h > .98f) {
+                        auto a = v.shown[g.first]->to, b = v.shown[g.first + 1]->to;
+                        if (a.x > b.x)
+                            std::swap(a, b);
+                        float gap = (b.x - a.x - a.w) / v.k;
+                        printf("gapDip=%.2f ", gap);
+                        if (gap < 4 || gap > 10)
+                            return 131;
+                    }
+                    if (!v.completeTiles(g.tiles))
+                        return 129;
+                    auto bad = g.tiles;
+                    bad.push_back(g.tiles.front());
+                    if (v.completeTiles(bad))
+                        return 130;
+                }
+            for (auto &g : v.groups)
+                for (int i = 0; i < g.count; ++i) {
+                    auto q = v.shown[g.first + i];
+                    auto b = q->to;
+                    if (b.w <= 0 || b.h <= 0 || !g.bounds.has(b.x + b.w * .5f, b.y + b.h * .5f))
+                        return 127;
+                    ++count;
+                }
+            printf("alt=%d groups=%zu windows=%d\n", alt, v.groups.size(), count);
+            if (!count || count != int(v.items.size()))
+                return 128;
+            v.hide();
+        }
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "idle") {
+        v.warm();
+        for (int i = 0; i < 3; i++) {
+            v.trimIdle();
+            if (!v.gpu.sleeping)
+                return 115;
+            v.quick(0, false);
+            v.quickIcons = true;
+            v.frame();
+            if (v.gpu.sleeping || v.iconSlots.size() != v.shown.size())
+                return 116;
+            for (int j = 0; j < int(v.iconSlots.size()); ++j) {
+                auto b = v.iconSlots[j];
+                if (v.iconAt(b.x + b.w / 2, b.y + b.h / 2) != j)
+                    return 117;
+            }
+            printf("wake=%d icons=%zu\n", i, v.iconSlots.size());
+            v.hide();
+        }
+        v.bindDesktop();
+        printf("shell desktop=%d\n", !!v.desktopSurface);
+        return v.desktopSurface ? 0 : 118;
+    }
     if (argc == 2 && std::string(argv[1]) == "recovery") {
         std::thread input(padThread);
         while (!padReady)
@@ -211,7 +319,7 @@ int main(int argc, char **argv) {
     }
     if (argc > 1) {
         bool success = true;
-        if (argc <= 3 && std::string(argv[1]) != "direct") {
+        if (argc <= 3 && std::string(argv[1]) == "focus") {
             auto stop = CreateEvent(nullptr, TRUE, TRUE, nullptr);
             std::thread identify(watchButtons, stop);
             identify.join();
@@ -291,6 +399,12 @@ int main(int argc, char **argv) {
                     v.frame();
                 printf("heldSelection=%d ", v.shown[v.selected]->hwnd == target);
                 v.quick(delta, true);
+                int expansion = 0;
+                while (v.launching && ++expansion < 100) {
+                    Sleep(4);
+                    v.frame();
+                }
+                printf("expand=%d ", expansion);
                 v.repeatTouch();
                 for (int j = 0; j < 7 && v.pending; j++) {
                     Sleep(45);
@@ -318,9 +432,41 @@ int main(int argc, char **argv) {
                 if (item->hwnd == target) {
                     auto box = item->hit;
                     auto xy = MAKELPARAM(int(box.x + box.w * .5f), int(box.y + box.h * .5f));
-                    SendMessage(host, WM_LBUTTONDOWN, MK_LBUTTON, xy);
-                    SendMessage(host, WM_LBUTTONUP, 0, xy);
+                    if (std::string(argv[1]) == "click") {
+                        DwmFlush();
+                        POINT original{};
+                        GetCursorPos(&original);
+                        POINT point{GET_X_LPARAM(xy), GET_Y_LPARAM(xy)};
+                        ClientToScreen(host, &point);
+                        if (WindowFromPoint(point) != host || GetAsyncKeyState(VK_LBUTTON) < 0)
+                            return 120;
+                        SetCursorPos(point.x, point.y);
+                        POINT actual{};
+                        GetCursorPos(&actual);
+                        if (actual.x != point.x || actual.y != point.y || WindowFromPoint(actual) != host)
+                            return 121;
+                        INPUT events[2]{};
+                        events[0].type = events[1].type = INPUT_MOUSE;
+                        events[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+                        events[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+                        SendInput(2, events, sizeof(INPUT));
+                        for (int i = 0; i < 50 && !v.closing; i++) {
+                            MSG m{};
+                            while (PeekMessage(&m, nullptr, 0, 0, PM_REMOVE))
+                                DispatchMessage(&m);
+                            Sleep(3);
+                        }
+                        GetCursorPos(&actual);
+                        if (actual.x == point.x && actual.y == point.y)
+                            SetCursorPos(original.x, original.y);
+                        printf("mouseActivated=%d ", GetForegroundWindow() == host);
+                    } else {
+                        SendMessage(host, WM_LBUTTONDOWN, MK_LBUTTON, xy);
+                        SendMessage(host, WM_LBUTTONUP, 0, xy);
+                    }
                     printf("selectedTarget=%d ", v.activate == target);
+                    if (v.activate != target)
+                        return 122;
                     found = true;
                     break;
                 }
@@ -332,6 +478,7 @@ int main(int argc, char **argv) {
                 Sleep(45);
                 v.retryFocus();
             }
+            printf("shell=%08lx ", v.lastActivation);
             bool initialFocus = GetForegroundWindow() == target;
             Sleep(100);
             wchar_t cls[128]{};

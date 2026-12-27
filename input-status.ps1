@@ -8,9 +8,9 @@ public static class TVXDiag {
 '@
 function Read-TaskViewXState{
 $window=[TVXDiag]::FindWindow('TaskViewX.Controller.1','TaskViewX')
-$names="State","Packets","Reports","Batches","Repairs","Resets","MaxQueueMs","GestureFlags","Registered","AxisEvents"
+$names="State","Packets","Reports","Batches","Repairs","Resets","MaxQueueMs","GestureFlags","Registered","AxisEvents","ScreenReports","ScreenMulti","ShellRouted","ScreenActive"
 $data=[ordered]@{}
-foreach($i in -1..8){
+foreach($i in -1..12){
 $value=[UIntPtr]::Zero
 $r=[TVXDiag]::SendMessageTimeout($window,(0x807c-[int]($i -lt 0)),[intptr]($i+0),[intptr]::Zero,3,450,[ref]$value)
 $data[$names[$i+1]]=if($r){$value.ToUInt64()}else{-1}

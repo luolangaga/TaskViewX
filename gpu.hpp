@@ -34,6 +34,32 @@ struct GPU {
     com_ptr<IDWriteTextLayout> dummy;
     UINT width = 0, height = 0;
     float dpi = 1;
+    bool sleeping = false;
+    void suspend() {
+        if (!swap || sleeping)
+            return;
+        ctx->SetTarget(nullptr);
+        if (SUCCEEDED(swap->ResizeBuffers(0, 2, 2, DXGI_FORMAT_UNKNOWN, 0)))
+            sleeping = true;
+        else
+            bind();
+    }
+    void resume() {
+        if (!sleeping)
+            return;
+        winrt::check_hresult(swap->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0));
+        bind();
+        sleeping = false;
+    }
+    void bind() {
+        com_ptr<IDXGISurface> surface;
+        winrt::check_hresult(swap->GetBuffer(0, IID_PPV_ARGS(surface.put())));
+        auto prop = BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                                      PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        com_ptr<ID2D1Bitmap1> bitmap;
+        winrt::check_hresult(ctx->CreateBitmapFromDxgiSurface(surface.get(), &prop, bitmap.put()));
+        ctx->SetTarget(bitmap.get());
+    }
     void init(HWND w, UINT x, UINT y, float scale) {
         using winrt::check_hresult;
         dpi = scale;
@@ -69,13 +95,7 @@ struct GPU {
         com_ptr<ID2D1Device> device;
         check_hresult(D2D1CreateDevice(dx.get(), nullptr, device.put()));
         check_hresult(device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, ctx.put()));
-        com_ptr<IDXGISurface> surface;
-        check_hresult(swap->GetBuffer(0, IID_PPV_ARGS(surface.put())));
-        auto prop = BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                                      PixelFormat(d.Format, D2D1_ALPHA_MODE_PREMULTIPLIED));
-        com_ptr<ID2D1Bitmap1> bitmap;
-        check_hresult(ctx->CreateBitmapFromDxgiSurface(surface.get(), &prop, bitmap.put()));
-        ctx->SetTarget(bitmap.get());
+        bind();
         check_hresult(ctx->CreateSolidColorBrush(ColorF(0u), brush.put()));
         check_hresult(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                           reinterpret_cast<IUnknown **>(dw.put())));

@@ -20,13 +20,41 @@ bool returning = false, restoreMode = false;
 Spring retreat{};
 int handoff = 0;
 Clock::time_point handoffTime{};
-float handoffFade = 0;
+int settledSamples = 0;
+HWND restoreForeground{};
 Group &history(GUID id) {
     for (auto &group : histories)
         if (group.id == id)
             return group;
     histories.push_back({id, {}});
     return histories.back();
+}
+std::unique_ptr<Item> desktopSurface;
+RECT desktopCrop{};
+void bindDesktop() {
+    desktopSurface.reset();
+    HWND shellWindow = GetShellWindow();
+    if (!shellWindow)
+        return;
+    HWND source = shellWindow;
+    if (!FindWindowEx(source, nullptr, L"SHELLDLL_DefView", nullptr)) {
+        for (HWND child = nullptr; (child = FindWindowEx(nullptr, child, L"WorkerW", nullptr));)
+            if (FindWindowEx(child, nullptr, L"SHELLDLL_DefView", nullptr)) {
+                source = child;
+                break;
+            }
+    }
+    RECT r{};
+    if (!GetWindowRect(source, &r))
+        return;
+    auto item = std::make_unique<Item>();
+    item->hwnd = source;
+    item->raise(w);
+    if (!item->thumb)
+        return;
+    desktopCrop = monitor.rcWork;
+    OffsetRect(&desktopCrop, -r.left, -r.top);
+    desktopSurface = std::move(item);
 }
 bool startReturn(bool up) {
     if (visible)
@@ -72,6 +100,7 @@ bool startReturn(bool up) {
     }
     if (transition.empty())
         return false;
+    bindDesktop();
     for (auto it = transition.rbegin(); it != transition.rend(); ++it)
         for (auto &q : items)
             if (q->hwnd == it->hwnd) {
@@ -88,7 +117,7 @@ bool startReturn(bool up) {
     gesture = 1;
     retreat = {};
     handoff = 0;
-    handoffFade = 0;
+    settledSamples = 0;
     activate = nullptr;
     desktopGoal = -1;
     last = Clock::now();
@@ -130,28 +159,42 @@ void applyReturn() {
             memory.push_back(a);
     }
     std::reverse(memory.begin(), memory.end());
-    if (restoreMode && transition.front().valid())
-        activate = transition.front().hwnd;
+    // Restore requests are asynchronous. Preserve the original top window only
+    // if the foreground still belongs to this restoration.
+    restoreForeground = GetForegroundWindow();
     handoff = 1;
     handoffTime = Clock::now();
 }
-void renderReturn(float dt) {
-    if (handoff > 0) {
-        bool busy = false;
-        for (auto &a : transition)
-            if (a.valid() && (IsIconic(a.hwnd) != FALSE) == restoreMode)
-                busy = true;
-        // Iconic state can change before the last native minimize frame reaches DWM.
-        float elapsed = std::chrono::duration<float>(Clock::now() - handoffTime).count();
-        if ((!busy && elapsed > .145f) || elapsed > .48f) {
-            handoffFade = std::min(1.f, handoffFade + std::min(dt, .03f) / .095f);
-            if (handoffFade >= 1.f) {
-                hide();
-                return;
-            }
+void checkReturn() {
+    if (!returning || handoff <= 0) {
+        KillTimer(w, 51);
+        return;
+    }
+    bool busy = false;
+    for (auto &a : transition)
+        if (a.valid() && !!IsIconic(a.hwnd) == restoreMode) {
+            busy = true;
+            break;
         }
-        queue();
-    } else if (!dragging) {
+    settledSamples = busy ? 0 : settledSamples + 1;
+    if (restoreMode && settledSamples == 1 && !transition.empty() && transition.front().valid()) {
+        HWND current = GetForegroundWindow();
+        if (current != transition.front().hwnd &&
+            (current == restoreForeground ||
+             std::any_of(transition.begin(), transition.end(), [&](auto &a) { return a.hwnd == current; })))
+            SetForegroundWindow(transition.front().hwnd);
+    }
+    float elapsed = std::chrono::duration<float>(Clock::now() - handoffTime).count();
+    // Keep a fully opaque final composition during the native minimize/restore.
+    // Fading overlapping layers separately exposes the wallpaper between them.
+    if ((settledSamples >= 3 && elapsed > .26f) || elapsed > .62f) {
+        hide();
+    }
+}
+void renderReturn(float dt) {
+    if (handoff > 0)
+        return;
+    if (!dragging) {
         retreat.step(dt, 34, 1.f);
         if (std::abs(retreat.p - retreat.target) < .005f) {
             if (!retreat.target) {
@@ -166,10 +209,19 @@ void renderReturn(float dt) {
     float p = std::clamp(restoreMode ? 1 - retreat.p : retreat.p, 0.f, 1.f);
     auto &g = gpu;
     g.ctx->BeginDraw();
-    float alpha = 1 - handoffFade * handoffFade * (3 - 2 * handoffFade);
+    constexpr float alpha = 1.f;
     auto wallpaper = g.picture(shell.walls[shell.current], g.width);
     g.ctx->Clear(ColorF(0x202020u, wallpaper ? 0.f : alpha));
     g.cover(wallpaper, wallpaperArea(), alpha);
+    if (desktopSurface) {
+        DWM_THUMBNAIL_PROPERTIES props{};
+        props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY;
+        props.fVisible = TRUE;
+        props.rcSource = desktopCrop;
+        props.rcDestination = {0, 0, LONG(W), LONG(H)};
+        props.opacity = BYTE(255 * alpha);
+        DwmUpdateThumbnailProperties(desktopSurface->thumb, &props);
+    }
     for (auto q : shown) {
         if (!q->thumb)
             continue;
@@ -183,14 +235,19 @@ void renderReturn(float dt) {
         props.rcDestination = b.pixels();
         props.opacity = BYTE(255 * alpha * std::clamp((1 - p) * 2.25f, 0.f, 1.f));
         props.fVisible = props.opacity > 0;
+        q->crop(props, {0, 0, LONG(W), LONG(H)});
         DwmUpdateThumbnailProperties(q->thumb, &props);
     }
     g.finish();
     if (!IsWindowVisible(w))
         ShowWindow(w, SW_SHOWNOACTIVATE);
     if (handoff < 0) {
-        DwmFlush();
         applyReturn();
+        if (returning) {
+            queued = false;
+            if (!SetTimer(w, 51, 16, nullptr))
+                hide();
+        }
     }
 }
 void verticalInput(float delta, float speed, bool end, bool once, VerticalMotion &gate) {

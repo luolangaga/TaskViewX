@@ -49,11 +49,13 @@ struct Style {
     bool previews() const { return desktop == 1; }
     bool showBar() const { return desktop != 3; }
     int icons = 1;
+    bool grouped = false;
     int cards, origin, material, layout, sort, titles, bar, opacity, accent;
     float gap, round, speed, damping, travel;
     void load(bool alt) {
         LPCWSTR s = alt ? L"Alt" : L"Win";
         icons = option(s, L"Icons", 1);
+        grouped = option(s, L"SnapGroups", 1) != 0;
         cards = option(s, L"Cards", 1);
         origin = option(s, L"Origin", 1);
         material = option(s, L"Material", 2, 0, 7);

@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu.hpp"
+#include <dxgi1_3.h>
 #include "focus.hpp"
 #include "touch.hpp"
 #include <chrono>
@@ -14,6 +15,24 @@ struct Item {
     HWND hwnd{};
     GUID desktop{};
     HTHUMBNAIL thumb{};
+    SIZE nativeSize{};
+    void crop(DWM_THUMBNAIL_PROPERTIES &p, RECT bounds) {
+        RECT dst = p.rcDestination, clip{};
+        if (!p.fVisible || !IntersectRect(&clip, &bounds, &dst)) {
+            p.dwFlags = DWM_TNP_VISIBLE;
+            p.fVisible = FALSE;
+            return;
+        }
+        if (!nativeSize.cx || !nativeSize.cy)
+            DwmQueryThumbnailSourceSize(thumb, &nativeSize);
+        if (nativeSize.cx <= 0 || nativeSize.cy <= 0)
+            return;
+        auto x = [&](LONG a) { return MulDiv(a - dst.left, nativeSize.cx, dst.right - dst.left); };
+        auto y = [&](LONG a) { return MulDiv(a - dst.top, nativeSize.cy, dst.bottom - dst.top); };
+        p.dwFlags |= DWM_TNP_RECTSOURCE;
+        p.rcDestination = clip;
+        p.rcSource = {x(clip.left), y(clip.top), x(clip.right), y(clip.bottom)};
+    }
     wstring name, app;
     Box from, to, hit, prior, content, closeHit, labelBox;
     bool concealed = false;
@@ -23,6 +42,7 @@ struct Item {
             if (thumb)
                 DwmUnregisterThumbnail(thumb);
             thumb = fresh;
+            nativeSize = {};
         }
     }
     float ratio = 1;
@@ -243,6 +263,7 @@ struct Overview {
                     }
                     CloseHandle(ph);
                 }
+
                 SIZE sz{r.right - r.left, r.bottom - r.top};
                 if (SUCCEEDED(DwmRegisterThumbnail(v.w, h, &q->thumb)))
                     DwmQueryThumbnailSourceSize(q->thumb, &sz);
@@ -296,7 +317,9 @@ struct Overview {
                     break;
                 }
     }
+#include "groups.hpp"
     void layout(bool animate) {
+        groups.clear();
         auto keep = chosen();
         shown.clear();
         selected = 0;
@@ -312,11 +335,19 @@ struct Overview {
         int n = int(shown.size());
         if (!n)
             return;
+        if (style.grouped)
+            collectGroups();
         restoreSelection(keep, 0);
         float reserved = style.previews() ? 166.f : 86.f;
         float gap = style.gap * k, top = (style.showBar() && !style.bar ? reserved : 42) * k,
               bottom = (style.showBar() && style.bar ? reserved : 44) * k;
         float h = H - top - bottom, margin = std::min(W * .07f, 1.7f * gap), width = W - 2 * margin;
+        if (!groups.empty()) {
+            snapTitle = option(L"General", L"English", 0) ? L"Snap group   ·   " : L"贴靠组   ·   ";
+            arrangeGroups(margin, top, width, std::max(1.f, h));
+            reflow = {animate ? 0.f : 1.f, 0, 1};
+            return;
+        }
         int cols = std::clamp(int(std::round(sqrt(n * width / h / 1.55f))), 1, n);
         if (style.layout == 0 || style.layout == 4) {
             double best = -1;
@@ -405,6 +436,21 @@ struct Overview {
         std::rotate(items.begin(), it, it + 1);
         return true;
     }
+    GUID newDesk{};
+    float insertion = 1;
+    void trimIdle() {
+        if (visible || !gpu.dev)
+            return;
+        mini.clear();
+        gpu.images.clear();
+        gpu.suspend();
+        com_ptr<ID2D1Device> d2;
+        gpu.ctx->GetDevice(d2.put());
+        if (d2)
+            d2->ClearResources(0);
+        if (auto dx = gpu.dev.try_as<IDXGIDevice3>())
+            dx->Trim();
+    }
     void warm() {
         if (visible)
             return;
@@ -440,6 +486,7 @@ struct Overview {
             }
         }
         prepared = true;
+        SetTimer(w, 50, 8000, nullptr);
     }
     bool opening = false;
     float enterTime = 0;
@@ -455,6 +502,7 @@ struct Overview {
         exitDesktop = {};
     }
     void open(bool a, bool manual = false) {
+        restoringTiles.clear();
         quickReuseUntil = 0;
         keyboardOwnsSelection();
         pending = nullptr;
@@ -524,7 +572,7 @@ struct Overview {
         if (a && !manual && chosen() == foreground)
             next(1);
         // Assign exposed windows to nearby slots in Overview. Preserve Alt+Tab cycle order.
-        if (style.origin && !alt && !style.sort && shown.size() > 1) {
+        if (style.origin && groups.empty() && !alt && !style.sort && shown.size() > 1) {
             auto current = shown[selected];
             std::vector<bool> taken(shown.size());
             std::vector<Item *> slots(shown.size());
@@ -577,6 +625,10 @@ struct Overview {
         SetTimer(w, 42, 750, nullptr);
     }
     void close(bool commit, bool taskbar = false) {
+        if (launching) {
+            hide();
+            return;
+        }
         if (closing && !taskbar)
             return;
         if (returning) {
@@ -624,6 +676,11 @@ struct Overview {
         if (activate)
             exitDuration = std::min(exitDuration, alt ? .115f : .19f);
         commitForeground = GetForegroundWindow();
+        // Transfer an actual click while this window still owns the foreground.
+        // Keep the live DWM preview on top for the remainder of its transition.
+        if (activate && commitForeground == w && IsWindowEnabled(activate) && !IsIconic(activate)) {
+            SetForegroundWindow(activate);
+        }
         if (activate && exitDuration && exitStart > .6f) {
             auto q = shown[selected];
             RECT r{};
@@ -732,6 +789,8 @@ struct Overview {
             close(false);
             return;
         }
+        if (switching && beginDesktopSlide(id))
+            return;
         hide();
         requestDesktop(id);
     }
@@ -739,6 +798,7 @@ struct Overview {
     DWORD focusTime{}, focusPid{}, focusThread{};
     ULONGLONG focusDeadline{};
     int attempts{};
+    HRESULT lastActivation = S_FALSE;
     void cancelFocus() {
         pending = nullptr;
         KillTimer(w, 47);
@@ -748,7 +808,7 @@ struct Overview {
         HWND current = GetForegroundWindow();
         LASTINPUTINFO info{sizeof info};
         GetLastInputInfo(&info);
-        if (!pending || visible || GetWindowThreadProcessId(pending, &pid) != focusThread ||
+        if (!pending || (visible && !launching) || GetWindowThreadProcessId(pending, &pid) != focusThread ||
             pid != focusPid || !IsWindowVisible(pending) || GetTickCount64() > focusDeadline ||
             (current == pending && !IsIconic(pending)) || info.dwTime != focusTime ||
             (current && current != previousForeground && current != w && current != pending)) {
@@ -758,7 +818,10 @@ struct Overview {
         // Never reissue a restore or change the destination to a sibling.
         if (!IsIconic(pending) && attempts < 2 && current != pending) {
             ++attempts;
-            SetForegroundWindow(pending);
+            if (!SetForegroundWindow(pending) && GetForegroundWindow() == current &&
+                IsWindowEnabled(pending) && GetAncestor(pending, GA_ROOTOWNER) == pending &&
+                GetLastActivePopup(pending) == pending)
+                lastActivation = shell.activateView(pending);
         }
     }
     void focusTarget(HWND target) {
@@ -790,18 +853,18 @@ struct Overview {
         attempts = 1;
         if (IsIconic(target))
             ShowWindowAsync(target, SW_RESTORE);
-        else if (previousForeground != target && !SetForegroundWindow(target) &&
-                 GetForegroundWindow()==previousForeground && IsWindowEnabled(target) &&
-                 !IsIconic(target) && GetWindowThreadProcessId(target,nullptr)==focusThread) {
-            // Request activation on the target's own queue without changing its size or waiting on it.
-            ShowWindowAsync(target, SW_SHOW);
-        }
+        else if (previousForeground != target)
+            SetForegroundWindow(target);
         if (GetForegroundWindow() == target && !IsIconic(target))
             cancelFocus();
         else
             SetTimer(w, 47, 32, nullptr);
     }
     void hide() {
+        restoringTiles.clear();
+        launching = false;
+        KillTimer(w, 51);
+        SetTimer(w, 50, 8000, nullptr);
         if (dismiss.hwnd) {
             dismiss.post();
             KillTimer(w, 48);
@@ -825,7 +888,16 @@ struct Overview {
                 focusTarget(activate);
         }
         commitForeground = nullptr;
+        if (destination != GUID_NULL && beginDesktopSlide(destination)) {
+            KillTimer(w, 42);
+            KillTimer(w, 81);
+            shown.clear();
+            tabs.clear();
+            activate = nullptr;
+            return;
+        }
         ShowWindow(w, SW_HIDE);
+        desktopSurface.reset();
         quickReuseUntil = quickActive && !remoteOnly && destination == GUID_NULL ? GetTickCount64() + 260 : 0;
         returning = false;
         stopRepeat();
@@ -1001,6 +1073,32 @@ struct Overview {
         m.onScreen = visibleNow;
         return SUCCEEDED(DwmUpdateThumbnailProperties(m.q->thumb, &props)) && visibleNow;
     }
+    bool beginDesktopSlide(GUID id) {
+        auto it = std::find(shell.ids.begin(), shell.ids.end(), id);
+        if (style.speed <= 0 || it == shell.ids.end() || shell.current < 0 || *it == shell.ids[shell.current])
+            return false;
+        int dest = int(it - shell.ids.begin());
+        if (mini.empty())
+            miniatures();
+        for (auto &a : items)
+            if (a->thumb) {
+                DWM_THUMBNAIL_PROPERTIES p{};
+                p.dwFlags = DWM_TNP_VISIBLE;
+                DwmUpdateThumbnailProperties(a->thumb, &p);
+            }
+        focus.conceal();
+        tabIds = shell.ids;
+        for (auto &m : mini)
+            m.onScreen = true;
+        fullSlide = switching = visible = true;
+        dragging = false;
+        desktopGoal = dest;
+        slide = {0, 0, float(dest - shell.current)};
+        progress = {1, 0, 1};
+        last = Clock::now();
+        queue();
+        return true;
+    }
     void renderSwitch(float dt) {
         bool settling = !dragging;
         if (!fullSlide) {
@@ -1015,6 +1113,9 @@ struct Overview {
             else if (settling) {
                 progress.step(dt, 50, 1.f);
                 if (progress.p < .035f) {
+                    if (desktopGoal >= 0 && desktopGoal < int(tabIds.size()) &&
+                        beginDesktopSlide(tabIds[desktopGoal]))
+                        return;
                     hide();
                     return;
                 }
@@ -1144,9 +1245,14 @@ struct Overview {
         queued = false;
         if (!visible)
             return;
+        gpu.resume();
         auto now = Clock::now();
         float dt = std::chrono::duration<float>(now - last).count();
         last = now;
+        if (launching) {
+            renderLaunch(dt);
+            return;
+        }
         if (returning) {
             renderReturn(dt);
             return;
@@ -1218,8 +1324,18 @@ struct Overview {
             g.cover(g.picture(imagePath, g.width), {0, 0, W, H}, p);
             g.box({0, 0, W, H}, 0, 0x0c101c, p * .01f * style.opacity);
         }
+        drawGroups(p, color);
         float barAlpha = std::clamp((p - .12f) / .80f, 0.f, 1.f);
         barAlpha = barAlpha * barAlpha * (3 - 2 * barAlpha);
+        RECT cardBounds{0, 0, LONG(W), LONG(H)};
+        if (style.showBar() && shell.current >= 0) {
+            float reserve = ((style.previews() ? 132.f : 39.f) + (style.bar ? 20.f : 23.f)) * k;
+            LONG clip = LONG(reserve * barAlpha);
+            if (style.bar)
+                cardBounds.bottom -= clip;
+            else
+                cardBounds.top += clip;
+        }
         auto textLabel = [&](const wstring &text, Box box, float opacity, bool center = true) {
             if (box.w <= 0 || opacity <= 0)
                 return;
@@ -1235,7 +1351,8 @@ struct Overview {
             if (closing && activate && !externalExit && a.exitAnchor.w > 0) {
                 float blend = std::clamp(p / std::max(.001f, exitStart), 0.f, 1.f);
                 b = a.exitAnchor;
-                if (a.hwnd == activate && !a.concealed) {
+                if ((a.hwnd == activate && !a.concealed) ||
+                    std::find(restoringTiles.begin(), restoringTiles.end(), a.hwnd) != restoringTiles.end()) {
                     b = mix(a.from, b, blend);
                 } else {
                     opacity = blend * blend;
@@ -1333,6 +1450,7 @@ struct Overview {
                 prop.rcDestination = b.pixels();
                 prop.opacity = BYTE(opacity * 255);
                 prop.fVisible = b.w > 1 && b.h > 1 && prop.opacity > 0;
+                a.crop(prop, cardBounds);
                 DwmUpdateThumbnailProperties(a.thumb, &prop);
             }
         }
@@ -1343,12 +1461,26 @@ struct Overview {
             bool miniBar = style.previews();
             float tw = std::min((miniBar ? 180 : 148) * k, W * .90f / (n + 1)),
                   th = miniBar ? 132 * k : 39 * k, sy = style.bar ? H - th - 15 * k : 18 * k;
-            sy += (style.bar ? 1 : -1) * 18 * k * (1 - barAlpha);
-            float left = (W - (n + 1) * tw) / 2;
-            g.box({left - 6 * k, sy - 5 * k, (n + 1) * tw + 12 * k, th + 10 * k}, 16 * k, 0x10121b,
+            sy += (style.bar ? 1 : -1) * (th + (style.bar ? 20.f : 23.f) * k) * (1 - barAlpha);
+            if (insertion < 1) {
+                insertion = style.speed > 0 ? std::min(1.f, insertion + std::min(.04f, dt) / .24f) : 1.f;
+                if (insertion < 1)
+                    queue();
+            }
+            float grow = insertion >= 1 ? 1.f : overviewEase(focus.motion, insertion, false);
+            float slots = n + grow;
+            float left = (W - slots * tw) / 2;
+            g.box({left - 6 * k, sy - 5 * k, slots * tw + 12 * k, th + 10 * k}, 16 * k, 0x10121b,
                   .78f * barAlpha);
             for (int i = 0; i <= n; i++) {
-                Box t{left + i * tw, sy, tw, th};
+                bool adding = i < n && shell.ids[i] == newDesk && grow < 1;
+                float shift = i == n ? (1 - grow) * tw : 0;
+                Box t{left + i * tw - shift, sy, tw, th};
+                if (adding) {
+                    t.y += (style.bar ? 1.f : -1.f) * 14 * k * (1 - grow);
+                    g.box(t, 10 * k, color, .23f * grow * (1 - grow) * 4);
+                }
+
                 tabs.push_back(t);
                 if (i == dropDesk)
                     g.box(t, 11 * k, color, .96f, 2 * k);
@@ -1360,12 +1492,12 @@ struct Overview {
                         g.box(t, 11 * k, color, .22f * barAlpha);
                 }
                 if (miniBar && i < n) {
-                    Box b{t.x + 8 * k, sy + 33 * k, tw - 16 * k, th - 42 * k};
-                    g.box(b, 6 * k, 0x30333c, barAlpha);
-                    g.cover(g.picture(shell.walls[i], 440), b, barAlpha);
+                    Box b{t.x + 8 * k, t.y + 33 * k, tw - 16 * k, th - 42 * k};
+                    g.box(b, 6 * k, 0x30333c, barAlpha * (adding ? grow : 1.f));
+                    g.cover(g.picture(shell.walls[i], 440), b, barAlpha * (adding ? grow : 1.f));
                     if (i == shell.current)
                         g.box({t.x + tw * .38f, t.y + th - 5 * k, tw * .24f, 3 * k}, 2 * k, color, barAlpha);
-                    if ((!active || dragging || progress.target == 0) && moving < 0)
+                    if (moving < 0)
                         for (auto &m : mini)
                             if (m.id == shell.ids[i]) {
                                 auto r = m.q->from;
@@ -1375,11 +1507,12 @@ struct Overview {
                                 props.rcDestination = z.pixels();
                                 props.opacity = BYTE(255 * barAlpha);
                                 props.fVisible = barAlpha > .1f;
+                                m.q->crop(props, {0, 0, LONG(W), LONG(H)});
                                 DwmUpdateThumbnailProperties(m.q->thumb, &props);
                             }
                     t.h = 32 * k;
                 }
-                textLabel(i < n ? shell.names[i] : L"＋", t, barAlpha);
+                textLabel(i < n ? shell.names[i] : L"＋", t, barAlpha * (adding ? grow : 1.f));
             }
         }
         if (shown.empty())

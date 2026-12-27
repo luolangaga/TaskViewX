@@ -293,20 +293,38 @@ struct Settings : ApplicationT<Settings, Markup::IXamlMetadataProvider> {
             });
             row(root, t(L"松手后保留面板", L"Keep open after release"), wait);
 
-            for (auto key : {L"QuickTitle", L"QuickReverse"}) {
+            for (auto key :
+                 {L"QuickTitle", L"QuickReverse", L"QuickSnapGroups", L"QuickIcons", L"QuickExpand"}) {
                 bool titleSetting = !wcscmp(key, L"QuickTitle");
                 ToggleSwitch sw;
-                sw.IsOn(option(L"General", key, titleSetting) != 0);
+                sw.IsOn(option(L"General", key, wcscmp(key, L"QuickReverse") != 0) != 0);
                 sw.Toggled([key](auto const &sender, auto const &) {
                     save(L"General", key, sender.template as<ToggleSwitch>().IsOn());
                 });
                 row(root,
-                    titleSetting ? t(L"显示窗口标题", L"Show window title")
-                                 : t(L"反转滑动方向", L"Reverse direction"),
+                    !wcscmp(key, L"QuickSnapGroups") ? t(L"显示 Windows 贴靠组", L"Show Windows Snap groups")
+                    : !wcscmp(key, L"QuickIcons")    ? t(L"显示全部窗口图标", L"Show all window icons")
+                    : !wcscmp(key, L"QuickExpand")   ? t(L"从预览展开窗口", L"Expand from preview")
+                    : titleSetting                   ? t(L"显示窗口标题", L"Show window title")
+                                                     : t(L"反转滑动方向", L"Reverse direction"),
                     sw);
             }
         } else if (sectionId == 3) {
             touchOption(false);
+ if(GetSystemMetrics(SM_MAXIMUMTOUCHES)>=3){
+ group(t(L"触摸屏",L"Touchscreen"));
+ auto controls=line();
+ button(controls,t(L"Windows 触摸设置",L"Windows touch settings"),[]{
+ ShellExecute(nullptr,L"open",L"ms-settings:devices-touch",nullptr,nullptr,SW_SHOW);
+ });
+ row(root,t(L"系统三指和四指手势",L"System gestures"),controls);
+ auto info=text(t(L"直接跟手需要先在 Windows 触摸设置里关闭三指和四指手势，以免两边同时响应。关闭这里的开关后，可在系统设置里恢复。",L"Turn off Windows three- and four-finger touch gestures before enabling direct touch. Restore them in Windows Settings when done."),13);
+ info.TextWrapping(TextWrapping::Wrap);info.Opacity(.76);root.Children().Append(info);
+ ToggleSwitch sw;sw.IsOn(option(L"General",L"TouchScreen",0)!=0);
+ sw.Toggled([](auto const& sender,auto const&){save(L"General",L"TouchScreen",sender.template as<ToggleSwitch>().IsOn());notify();});
+ row(root,t(L"触摸屏直接跟手",L"Direct touchscreen gestures"),sw);
+ group(t(L"手势设置",L"Gesture settings"));
+ }
 
             ComboBox follow;
             follow.Width(225);
@@ -393,6 +411,8 @@ struct Settings : ApplicationT<Settings, Markup::IXamlMetadataProvider> {
             group(t(L"动画与背景", L"Motion and background"));
             choice(root, t(L"运动轨迹", L"Motion"), L"Origin", 1,
                    {t(L"从屏幕外飞入", L"Fly in from edges"), t(L"从原位置缩放", L"Scale from windows")});
+            choice(root, t(L"窗口分组", L"Window grouping"), L"SnapGroups", 1,
+                   {t(L"独立窗口", L"Individual windows"), t(L"显示 Windows 贴靠组", L"Show Windows Snap groups")});
             choice(root, t(L"背景", L"Background"), L"Material", 2,
                    {t(L"纯透明", L"Clear"), t(L"半透明", L"Tint"), t(L"实时模糊", L"Live blur"), L"Acrylic",
                     L"Mica", t(L"深色", L"Solid dark"), t(L"图片", L"Picture"),

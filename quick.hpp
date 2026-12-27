@@ -2,6 +2,42 @@
 bool quickActive = false, quickTitle = true, quickStay = false, quickLight = false, quickDesktop = false;
 float quickScroll = 0, quickScale = 1, quickWidth = 284, offset = 0, quickBase = 0;
 Spring focusSpring{};
+bool quickIcons = true, quickExpand = true;
+std::vector<Box> iconSlots;
+int iconAt(float x, float y) const {
+    for (int i = 0; i < int(iconSlots.size()); ++i)
+        if (iconSlots[i].has(x, y))
+            return i;
+    return -1;
+}
+float launchTime = 0;
+Box launchFrom{}, launchTo{};
+bool launching = false;
+void renderLaunch(float dt) {
+    launchTime += std::min(dt, .04f);
+    auto &q = *shown[selected];
+    if (launchTime >= .165f || !IsWindow(q.hwnd)) {
+        hide();
+        return;
+    }
+    float u = launchTime / .165f, t = overviewEase(focus.motion, u, false);
+    auto &g = gpu;
+    g.ctx->BeginDraw();
+    g.ctx->Clear(ColorF(0u, 0.f));
+    Box b = mix(launchFrom, launchTo, t);
+    b.y -= std::sin(t * 3.14159265f) * 12 * k;
+    g.box({b.x - 2 * k, b.y - 2 * k, b.w + 4 * k, b.h + 4 * k}, 9 * k, quickAccent, .6f * (1 - t));
+    DWM_THUMBNAIL_PROPERTIES p{};
+    p.dwFlags = DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_RECTSOURCE;
+    p.fVisible = TRUE;
+    p.rcDestination = b.pixels();
+    p.opacity = BYTE(255 * std::min(1.f, (1 - u) * 4));
+
+    q.crop(p, {0, 0, LONG(W), LONG(H)});
+    DwmUpdateThumbnailProperties(q.thumb, &p);
+    g.finish();
+    queue();
+}
 
 int quickOrigin = 0;
 float lastRaw = 0, travelStart = 0, extremeRaw = 0;
@@ -123,6 +159,49 @@ void finishQuick(bool commit) {
         afterPid = q->ownerPid;
         afterThread = q->ownerThread;
     }
+    if (q && id == GUID_NULL && quickExpand && q->thumb && q->hit.w > 0 && q->content.w > 0 &&
+        IsWindowVisible(w)) {
+        DWORD pid{};
+        auto tid = GetWindowThreadProcessId(target, &pid);
+        if (tid && tid == q->ownerThread && pid == q->ownerPid) {
+            RECT r{};
+            GetWindowRect(target, &r);
+            if (IsIconic(target)) {
+                WINDOWPLACEMENT wp{sizeof wp};
+                if (GetWindowPlacement(target, &wp)) {
+                    r = wp.rcNormalPosition;
+                    OffsetRect(&r, monitor.rcWork.left - monitor.rcMonitor.left,
+                               monitor.rcWork.top - monitor.rcMonitor.top);
+                    if (wp.flags & WPF_RESTORETOMAXIMIZED)
+                        r = monitor.rcWork;
+                }
+            }
+            RECT clip{};
+            if (IntersectRect(&clip, &r, &monitor.rcWork)) {
+                launchFrom = q->content;
+                launchTo = {float(r.left - monitor.rcWork.left), float(r.top - monitor.rcWork.top),
+                            float(r.right - r.left), float(r.bottom - r.top)};
+                for (auto other : shown)
+                    if (other != q && other->thumb) {
+                        DWM_THUMBNAIL_PROPERTIES p{};
+                        p.dwFlags = DWM_TNP_VISIBLE;
+                        DwmUpdateThumbnailProperties(other->thumb, &p);
+                    }
+                stopRepeat();
+                cancelHover();
+                focus.conceal();
+                launching = true;
+                quickActive = dragging = false;
+                gesture = 0;
+                launchTime = 0;
+                last = Clock::now();
+                activate = nullptr;
+                focusTarget(target);
+                queue();
+                return;
+            }
+        }
+    }
     activate = id == GUID_NULL ? target : nullptr;
     hide();
     if (id != GUID_NULL && IsWindow(target)) {
@@ -168,6 +247,9 @@ void quick(float d, bool end) {
                      option(L"General", L"QuickDistance", 13, 5, 40);
         if (!option(L"General", L"QuickReverse", 0))
             quickScale = -quickScale;
+        quickIcons = option(L"General", L"QuickIcons", 1) != 0;
+        quickExpand = option(L"General", L"QuickExpand", 1) != 0 && option(L"Alt", L"Speed", 28) > 0;
+        iconSlots.clear();
         quickTitle = option(L"General", L"QuickTitle", 1) != 0;
         quickStay = option(L"General", L"QuickStay", 0) != 0;
         quickWidth = option(L"General", L"QuickWidth", 410, 240, 520) * k;
@@ -190,6 +272,12 @@ void quick(float d, bool end) {
                     pos = 0;
                 shown[pos] = mru[j];
             }
+        }
+        groups.clear();
+        if (!shown.empty() && option(L"General", L"QuickSnapGroups", 1)) {
+            auto original = shown[quickOrigin];
+            collectGroups();
+            quickOrigin = int(std::find(shown.begin(), shown.end(), original) - shown.begin());
         }
         selected = quickOrigin;
         quickScroll = float(std::max(0, selected - quickSlots() / 2));
@@ -301,7 +389,10 @@ void renderQuick(float dt) {
     float gap = 12 * k, pad = 16 * k, cw = std::min(quickWidth, W * .84f), stride = cw + gap;
     int count = quickSlots();
     float width = stride * count - gap + 2 * pad, head = quickTitle ? 40 * k : 12 * k, ph = cw * .64f;
-    float ch = ph + head + 10 * k, height = ch + 2 * pad + (n > count ? 16 * k : 0.f);
+    float ch = ph + head + 10 * k, height = ch + 2 * pad +
+                                            (quickIcons && n ? 48 * k
+                                             : n > count     ? 16 * k
+                                                             : 0.f);
     Box panel{(W - width) * .5f, (H - height) * .5f, width, height};
 
     UINT ink = quickLight ? 0x181818 : 0xffffff;
@@ -383,7 +474,30 @@ void renderQuick(float dt) {
         focusFrame(rect, 1, goal, repeating ? std::min(165, interval(lastRaw)) : 210);
     }
     g.ctx->PopAxisAlignedClip();
-    if (n > count) {
+    iconSlots.clear();
+    if (quickIcons && n) {
+        float step = std::min(36 * k, (width - 2 * pad) / n), left = (W - n * step) * .5f,
+              y = panel.y + height - 32 * k;
+        g.box({left + quickScroll * step, y - 17 * k, step * count, 34 * k}, 9 * k, ink, .072f);
+        g.box({left + cursor * step, y - 17 * k, step, 34 * k}, 8 * k, quickAccent, .22f);
+        for (int i = 0; i < n; ++i) {
+            float weight = std::max(0.f, 1 - std::abs(i - cursor));
+            float s = std::min(step * .82f, (20 + 4 * weight) * k), x = left + (i + .5f) * step;
+            iconSlots.push_back({x - step * .5f, y - 18 * k, step, 38 * k});
+            Box img{x - s / 2, y - s / 2 - weight * 2 * k, s, s};
+            if (shown[i]->icon)
+                g.cover(shown[i]->icon.get(), img, .84f + .16f * weight);
+            else
+                g.box(img, s * .2f, ink, .45f);
+        }
+        for (auto &group : groups)
+            if (group.count > 1) {
+                float x = left + group.first * step;
+                g.box({x + 2 * k, y + 21 * k, group.count * step - 4 * k, 2 * k}, k, ink, .30f);
+            }
+        float mark = std::min(14 * k, step * .82f);
+        g.box({left + (selected + .5f) * step - mark / 2, y + 14 * k, mark, 3 * k}, 1.5f * k, quickAccent, 1);
+    } else if (n > count) {
         float track = std::min(170 * k, width * .54f), y = panel.y + height - 15 * k;
         g.box({(W - track) / 2, y, track, 3 * k}, 1.5f * k, ink, .105f);
         float thumb = track * std::min(1.f, std::max(.12f, float(count) / n));

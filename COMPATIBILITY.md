@@ -1,5 +1,13 @@
 # TaskViewX 0.10 兼容性报告
 
+## 本轮本机验证（未打包）
+
+- Windows 11 26300 上，来自另一进程的 Win + Tab、Alt + Tab 均显示 TaskViewX。UI Automation 直接切换 Explorer 的 TaskViewButton 时，检测到原生界面后成功转接一次。该路径需要可识别的原生标题和可用的任务栏按钮，无法保证原生界面零闪现。
+- 贴靠组通过 [IsWindowArranged](https://learn.microsoft.com/en-us/windows/win32/winmsg/winuser/nf-winuser-iswindowarranged) 与同屏可见窗口的占用范围推断，不读取系统组 ID。两张实际半屏预览在两种概览中间隔均为 7 DIP。只有一个贴靠窗口时保留独立预览。最小化、分屏不完整、同屏多组重叠时可能无法识别。
+- 测试进程用系统鼠标输入在自己的预览中选中普通和最小化测试窗口，两者均获得前台。仅向后台窗口投递点击消息时仍观察到前台请求失败。Shell 辅助激活只用于 26300 且核对窗口句柄和当前桌面，接口布局参考 [Windows 桌面接口定义](https://github.com/RadAd/DesktopsMenu/blob/master/Win10Desktops.h)。
+- 本机没有实体触摸屏。系统报告 10 个触点，Raw Input 注册成功，120 秒收到 0 份触摸屏报告。全局指针重定向返回错误 5，参见 [Microsoft UIAccess 要求](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerpointerinputtarget)。触摸屏跟手为独立开关，默认关闭，未实机验收。使用前需处理 [Windows 系统手势冲突](https://learn.microsoft.com/en-us/windows/win32/wintouch/detecting-and-tracking-multiple-touch-points)。
+- 三指显示桌面和恢复窗口采用不透明末帧交接。跟手、一次滑动、取消、保留先前最小化窗口均完成测试，未通过逐帧录制验收零闪烁。
+
 本机 Windows 11 Build 26300。使用 [DesktopClickTest selection](reports/selection10.txt) 回放 Win + Tab 和 Alt + Tab 的窗口过程，覆盖静止指针、鼠标重新接手、列表重排、重新枚举、确认目标、方向键与取消。测试检查提交的 HWND，不会关闭真实应用。这不能替代实体键盘在全部前台应用上的测试。历史报告里的桌面标识片段已替换为 A、B。
 
 ## 0.9 兼容性记录

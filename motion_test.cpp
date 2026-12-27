@@ -109,11 +109,14 @@ int main(int argc, char **argv) {
             v.prepared = true;
         };
         auto pump = [&] {
-            for (int i = 0; i < 180 && v.queued; i++) {
+            for (int i = 0; i < 280 && (v.queued || (v.returning && v.handoff > 0)); i++) {
                 MSG msg{};
                 while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
                     DispatchMessage(&msg);
-                v.frame();
+                if (v.returning && v.handoff > 0)
+                    v.checkReturn();
+                else
+                    v.frame();
                 Sleep(4);
             }
         };

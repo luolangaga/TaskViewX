@@ -17,7 +17,12 @@
 TRACELOGGING_DEFINE_PROVIDER(provider, "TaskViewX",
                              (0xa7a16184, 0x384a, 0x4521, 0xa1, 0x8d, 0x55, 0x66, 0xa3, 0xbc, 0x21, 0x05));
 Overview overview;
-Pad pad;
+Pad pad, screenPad;
+HWND screenWindow{};
+std::atomic<bool> receiveScreen{};
+std::atomic<unsigned> screenReports{}, screenMulti{};
+unsigned shellRouted{};
+bool usingScreen = false;
 Gesture gesture;
 HWND host{}, rawWindow{};
 NOTIFYICONDATA tray{sizeof tray};
@@ -39,6 +44,8 @@ void CALLBACK changes(HWINEVENTHOOK, DWORD event, HWND h, LONG id, LONG, DWORD, 
         GetClassName(h, cls, 128);
         if (!wcscmp(cls, L"MultitaskingViewFrame") || !wcscmp(cls, L"XamlExplorerHostIslandWindow"))
             nativeEvents++;
+        if (enabled && shellWake && nativeOverview(h))
+            SetEvent(shellWake);
     }
     if (!overview.visible && !GetParent(h) && !(GetWindowLong(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) {
         if (event != EVENT_SYSTEM_FOREGROUND)
@@ -170,6 +177,7 @@ struct ContactFrame {
     float x, y;
     unsigned mask;
     ULONGLONG time;
+    bool screen = false;
 };
 std::mutex padLock;
 std::deque<ContactFrame> contactQueue;
@@ -206,18 +214,26 @@ void repairPad(HWND h) {
     }
 }
 LRESULT CALLBACK inputProc(HWND h, UINT msg, WPARAM a, LPARAM b) {
+    bool screen = h == screenWindow;
+    auto &sensor = screen ? screenPad : pad;
     if (msg == WM_TIMER && a == 1 && receivePad) {
         repairPad(h);
         return 0;
     }
-    if (msg == WM_INPUT_DEVICE_CHANGE && a == GIDC_REMOVAL && HANDLE(b) == pad.device) {
-        pad.device = nullptr;
+    if (msg == WM_INPUT_DEVICE_CHANGE && a == GIDC_REMOVAL && HANDLE(b) == sensor.device) {
+        sensor.device = nullptr;
         PostMessage(host, WM_INPUT_DEVICE_CHANGE, a, b);
     }
-    if (msg == WM_INPUT && receivePad) {
-        ++packets;
-        pad.read(b, [](int n, float x, float y, unsigned ids) {
-            reportCount = pad.reports;
+    if (msg == WM_INPUT && (screen ? receiveScreen : receivePad)) {
+        if (!screen)
+            ++packets;
+        sensor.read(b, [screen](int n, float x, float y, unsigned ids) {
+            if (screen) {
+                screenReports = screenPad.reports;
+                if (n >= 3)
+                    ++screenMulti;
+            } else
+                reportCount = pad.reports;
             std::lock_guard lock(padLock);
             if (contactQueue.empty() && !PostMessage(host, touchBatch, 0, 0))
                 return;
@@ -226,7 +242,7 @@ LRESULT CALLBACK inputProc(HWND h, UINT msg, WPARAM a, LPARAM b) {
                 contactQueue.clear();
                 contactQueue.push_back({-1, 0, 0, 0, now});
             }
-            contactQueue.push_back({n, x, y, ids, now});
+            contactQueue.push_back({n, x, y, ids, now, screen});
         });
     }
     return DefWindowProc(h, msg, a, b);
@@ -241,10 +257,15 @@ void padThread() {
         CreateWindow(raw.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, raw.hInstance, nullptr);
     if (rawWindow)
         SetTimer(rawWindow, 1, 350, nullptr);
+    if (GetSystemMetrics(SM_MAXIMUMTOUCHES) >= 3)
+        screenWindow = CreateWindow(raw.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
+                                    raw.hInstance, nullptr);
     padReady = true;
     MSG m;
     while (GetMessage(&m, nullptr, 0, 0) > 0)
         DispatchMessage(&m);
+    if (screenWindow)
+        DestroyWindow(screenWindow);
     if (rawWindow)
         DestroyWindow(rawWindow);
 }
@@ -494,6 +515,14 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 return gesture.axis | (v.dragging ? 16 : 0) | (v.visible ? 32 : 0) | (v.verifying ? 64 : 0);
             case 7:
                 return registeredPad(rawWindow);
+            case 9:
+                return screenReports.load();
+            case 10:
+                return screenMulti.load();
+            case 11:
+                return shellRouted;
+            case 12:
+                return receiveScreen ? 1 : 0;
             case 8:
                 return axes[1] + axes[2] + axes[3] + axes[4];
             default:
@@ -507,6 +536,20 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 SetTimer(w, 44, 80, nullptr);
             }
             if (!demo && !testing) {
+                bool wantScreen = screenWindow && option(L"General", L"TouchScreen", 0);
+                if (wantScreen != receiveScreen) {
+                    RAWINPUTDEVICE device{
+                        13, 4, DWORD(wantScreen ? RIDEV_INPUTSINK | RIDEV_DEVNOTIFY : RIDEV_REMOVE),
+                        wantScreen ? screenWindow : nullptr};
+                    BOOL registered = RegisterRawInputDevices(&device, 1, sizeof device);
+                    receiveScreen = wantScreen && registered;
+                    if (!receiveScreen && usingScreen)
+                        resetPadInteraction();
+                    if (wantScreen && !registered) {
+                        save(L"General", L"TouchScreen", 0);
+                        MessageBox(w, L"Windows 未能注册触摸屏输入。", L"TaskViewX", MB_ICONWARNING);
+                    }
+                }
                 if (!option(L"General", L"Pad", 0))
                     stopTouch();
                 else if (!touching && !beginTouch()) {
@@ -514,7 +557,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                     MessageBox(w, L"未能确认系统手势已暂停，已撤销接管。", L"TaskViewX", MB_ICONWARNING);
                 }
             }
-            if (v.visible && !v.switching && !v.quickActive && !v.returning) {
+            if (v.visible && !v.launching && !v.switching && !v.quickActive && !v.returning) {
                 v.style.load(v.alt);
                 if (!v.style.previews())
                     v.mini.clear();
@@ -539,6 +582,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             return 0;
         case ALT:
         case WIN:
+            if (v.launching)
+                v.hide();
             if (v.quickActive || v.returning || v.switching || (v.visible && v.alt != (msg == ALT))) {
                 v.desktopGoal = -1;
                 v.activate = nullptr;
@@ -568,10 +613,10 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 v.activate = nullptr;
                 v.next(int(a));
             }
-            opened = v.visible && !v.closing;
+            opened = v.visible && !v.closing && !v.launching && !v.returning;
             return 0;
         case NEXT:
-            if (!v.visible || v.closing || v.returning || v.switching)
+            if (!v.visible || v.launching || v.closing || v.returning || v.switching)
                 return 0;
             if (b)
                 v.arrow(int(b));
@@ -586,7 +631,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             opened = false;
             return 0;
         case SEARCH:
-            if (!v.visible || v.quickActive || v.returning || v.switching || v.closing)
+            if (!v.visible || v.launching || v.quickActive || v.returning || v.switching || v.closing)
                 return 0;
             v.keyboardOwnsSelection();
             if (a == VK_DELETE) {
@@ -605,7 +650,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         case FRAME: {
             bool first = !IsWindowVisible(w);
             v.frame();
-            opened = v.visible && !v.closing;
+            opened = v.visible && !v.closing && !v.launching && !v.returning;
             frames++;
             if (touchPending && v.visible) {
                 touchPending = false;
@@ -650,9 +695,17 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                     TraceLoggingWrite(provider, "TouchBacklog", TraceLoggingUInt64(delay, "QueuedMs"),
                                       TraceLoggingUInt32(unsigned(framesIn.size()), "Frames"));
             }
-            for (auto [n, x, y, mask, tick] : framesIn) {
-                if (!touching)
-                    break;
+            for (auto [n, x, y, mask, tick, screen] : framesIn) {
+                if (n >= 0 && (screen ? !receiveScreen : !touching))
+                    continue;
+                if (n >= 0 && screen != usingScreen) {
+                    if (n < 3 || (gesture.axis && tick <= gesture.t + 240))
+                        continue;
+                    if (gesture.axis)
+                        resetPadInteraction();
+                    gesture = {};
+                    usingScreen = screen;
+                }
                 if (n < 0) {
                     resetPadInteraction();
                     continue;
@@ -693,7 +746,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                                  axes[axis]++;
                                  if (!v.visible)
                                      triggered = Clock::now();
-                                 if (!end && v.closing && !v.dragging) {
+                                 if (!end && (v.closing || v.launching || (v.returning && v.handoff > 0)) &&
+                                     !v.dragging) {
                                      v.hide();
                                  }
                                  if (!end && v.switching && !v.dragging)
@@ -708,11 +762,15 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                                      v.verticalInput(d, speed, end, once, vertical);
                                  } else
                                      v.touch(axis, d, speed, end);
-                                 opened = v.visible;
+                                 opened = v.visible && !v.launching && !v.returning;
                              });
             }
             return 0;
         }
+        case WM_NCHITTEST:
+            if (v.launching || (v.returning && v.handoff > 0))
+                return HTTRANSPARENT;
+            break;
         case WM_MOUSEACTIVATE:
             return v.visible && !v.switching && !v.returning ? MA_ACTIVATE : MA_NOACTIVATE;
         case WM_CANCELMODE:
@@ -735,7 +793,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         case WM_MOUSEMOVE: {
             if (!v.visible)
                 return 0;
-            if (v.returning || v.closing)
+            if (v.returning || v.closing || v.launching)
                 return 0;
             int item = -1, desk = -1;
             float x = float(GET_X_LPARAM(b)), y = float(GET_Y_LPARAM(b));
@@ -743,8 +801,10 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 if (i != v.moving && v.shown[i]->hit.has(x, y))
                     item = i;
             if (v.quickActive) {
+                if (item < 0)
+                    item = v.iconAt(x, y);
                 v.quickPointer(msg, item);
-                opened = v.visible;
+                opened = v.visible && !v.launching && !v.returning;
                 return 0;
             }
             for (int i = 0; i < int(v.tabs.size()); i++)
@@ -791,6 +851,15 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 SetCapture(w);
                 return 0;
             }
+            if (pressed < 0 && tabDown < 0 && GetCapture() == w && v.progress.p > .94f) {
+                for (auto &group : v.groups)
+                    if (group.count > 1 && group.header.has(x, y) && group.header.has(v.downX, v.downY)) {
+                        ReleaseCapture();
+                        v.selectTiles(group);
+                        opened = v.visible && !v.closing;
+                        return 0;
+                    }
+            }
             int source = pressed, fromDesk = tabDown;
             bool dragged = v.moving >= 0;
             HWND sourceWindow = source >= 0 && source < int(v.shown.size()) ? v.shown[source]->hwnd : nullptr;
@@ -823,6 +892,11 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 com_ptr<Space> space;
                 report(s.m->Create(space.put()));
                 s.sync();
+                if (space) {
+                    space->Id(&v.newDesk);
+                    v.insertion = 0;
+                    v.last = Clock::now();
+                }
                 if (dragged && space && sourceWindow) {
                     GUID created{};
                     space->Id(&created);
@@ -861,13 +935,18 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 v.close(false, true);
             opened = false;
             return 0;
+        case shellEntered:
+            ++shellRouted;
+            if (!v.visible && enabled)
+                PostMessage(w, WIN, 0, 0);
+            return 0;
         case ButtonRefresh:
             taskButtons.refresh();
             return 0;
         case WM_TIMER:
             if (a == 48) {
                 v.checkDismissal();
-                opened = v.visible && !v.closing;
+                opened = v.visible && !v.closing && !v.launching && !v.returning;
                 return 0;
             }
             if (a == 49) {
@@ -896,6 +975,18 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                     if (!v.visible)
                         SetTimer(w, 44, 80, nullptr);
                 }
+                return 0;
+            }
+            if (a == 51) {
+                v.checkReturn();
+                if (!v.visible)
+                    opened = false;
+                return 0;
+            }
+            if (a == 50) {
+                KillTimer(w, 50);
+                if (!v.visible)
+                    v.trimIdle();
                 return 0;
             }
             if (a == 44) {
@@ -996,6 +1087,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int) {
         }
         return 0;
     }
+    if (!wcscmp(args, L"--show") || !wcscmp(args, L"--switch")) {
+        auto h = FindWindow(engine, nullptr);
+        if (!h)
+            return 2;
+        DWORD pid{};
+        GetWindowThreadProcessId(h, &pid);
+        AllowSetForegroundWindow(pid);
+        return PostMessage(h, !wcscmp(args, L"--show") ? WIN : ALT, 1, 0) ? 0 : 3;
+    }
     trial = !wcscmp(args, L"--trial");
     demo = trial || wcsstr(args, L"--demo") || wcsstr(args, L"--bench");
     testing = wcsstr(args, L"--test") != nullptr;
@@ -1055,6 +1155,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int) {
     HANDLE stopWatch = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     std::thread watcher;
     if (!demo && !testing) {
+        shellWake = CreateEvent(nullptr, FALSE, FALSE, nullptr);
         buttonOwner = host;
         if (stopWatch)
             watcher = std::thread(watchButtons, stopWatch);
@@ -1125,6 +1226,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int) {
     }
     if (stopWatch)
         CloseHandle(stopWatch);
+    if (shellWake)
+        CloseHandle(shellWake);
     Shell_NotifyIcon(NIM_DELETE, &tray);
     if (testing || demo) {
         FILE *f{};

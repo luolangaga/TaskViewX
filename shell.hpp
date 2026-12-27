@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <inspectable.h>
 #include <winstring.h>
 #include <shobjidl.h>
 #include <servprov.h>
@@ -49,7 +50,29 @@ struct __declspec(uuid("4CE81583-1E4C-4632-A621-07A53543148F")) Pins : IUnknown 
     STDMETHOD(Add)(IUnknown *) PURE;
     STDMETHOD(Del)(IUnknown *) PURE;
 };
+// Application view ABI, including the three IInspectable slots.
+struct __declspec(uuid("372E1D3B-38D3-42E4-A15B-8AB2B178F513")) WindowView : IInspectable {
+    STDMETHOD(Focus)() PURE;
+    STDMETHOD(SwitchTo)() PURE;
+    STDMETHOD(TryBack)(IUnknown *) PURE;
+    STDMETHOD(Thumbnail)(HWND *) PURE;
+};
 struct DesktopShell {
+    HRESULT activateView(HWND h) {
+        if (!views || build != 26300)
+            return E_NOINTERFACE;
+        com_ptr<IUnknown> obj;
+        if (FAILED(views->View(h, obj.put())) || !obj)
+            return E_FAIL;
+        auto view = obj.try_as<WindowView>();
+        HWND thumbnail{};
+        if (!view || FAILED(view->Thumbnail(&thumbnail)) || thumbnail != h)
+            return E_FAIL;
+        BOOL onDesktop = FALSE;
+        if (!api || FAILED(api->IsWindowOnCurrentVirtualDesktop(h, &onDesktop)) || !onDesktop)
+            return E_FAIL;
+        return view->SwitchTo();
+    }
     com_ptr<IVirtualDesktopManager> api;
     com_ptr<Manager> m;
     com_ptr<Collection> views;

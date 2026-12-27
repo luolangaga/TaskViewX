@@ -22,6 +22,22 @@ int main(int argc, char **argv) {
     printf("SPI=%d present=%d active=%d contacts=%u\n", ok, !!p.touchpadPresent, !!p.touchpadActive,
            p.maxSupportedContacts);
     HWND w = CreateWindow(L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    HANDLE token{};
+    DWORD access = 0, bytes = 0;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        GetTokenInformation(token, TokenUIAccess, &access, sizeof access, &bytes);
+        CloseHandle(token);
+    }
+    RAWINPUTDEVICE screen{13, 4, RIDEV_INPUTSINK, w};
+    printf("touchpoints=%d uiaccess=%lu screenRawRegistration=%d\n", GetSystemMetrics(SM_MAXIMUMTOUCHES),
+           access, RegisterRawInputDevices(&screen, 1, sizeof screen));
+    if (!access) {
+        BOOL accepted = RegisterPointerInputTarget(w, PT_TOUCH);
+        auto err = GetLastError();
+        if (accepted)
+            UnregisterPointerInputTarget(w, PT_TOUCH);
+        printf("pointerRedirect=%d err=%lu\n", accepted, err);
+    }
     printf("RIDEV_INPUTSINK=%d\n", padSink(w));
     UINT n = 0;
     GetRawInputDeviceList(nullptr, &n, sizeof(RAWINPUTDEVICELIST));
@@ -31,7 +47,8 @@ int main(int argc, char **argv) {
             RID_DEVICE_INFO i{sizeof i};
             UINT z = sizeof i;
             if (GetRawInputDeviceInfo(d.hDevice, RIDI_DEVICEINFO, &i, &z) == UINT(-1) ||
-                i.dwType != RIM_TYPEHID || i.hid.usUsagePage != 13 || i.hid.usUsage != 5)
+                i.dwType != RIM_TYPEHID || i.hid.usUsagePage != 13 ||
+                (i.hid.usUsage != 5 && i.hid.usUsage != 4))
                 continue;
             z = 0;
             GetRawInputDeviceInfo(d.hDevice, RIDI_PREPARSEDDATA, nullptr, &z);
@@ -40,14 +57,16 @@ int main(int argc, char **argv) {
             auto pp = (PHIDP_PREPARSED_DATA)buf.data();
             HIDP_CAPS c{};
             HidP_GetCaps(pp, &c);
-            printf("PTP bytes=%u links=%u values=%u\n", c.InputReportByteLength, c.NumberLinkCollectionNodes,
-                   c.NumberInputValueCaps);
+            printf("digitizer usage=%d bytes=%u links=%u values=%u\n", i.hid.usUsage, c.InputReportByteLength,
+                   c.NumberLinkCollectionNodes, c.NumberInputValueCaps);
             std::vector<HIDP_VALUE_CAPS> caps(c.NumberInputValueCaps);
             HidP_GetValueCaps(HidP_Input, caps.data(), &c.NumberInputValueCaps, pp);
             for (auto v : caps)
                 printf("report=%d link=%d usage=%x:%x max=%ld\n", v.ReportID, v.LinkCollection, v.UsagePage,
                        v.NotRange.Usage, v.LogicalMax);
         }
+    if (argc > 1 && std::string(argv[1]) == "touch")
+        return 0;
     auto hook = SetWindowsHookEx(WH_KEYBOARD_LL, test, GetModuleHandle(nullptr), 0);
     if (hook) {
         INPUT a[2]{};
