@@ -748,6 +748,11 @@ struct Overview {
             verifying = false;
             if (!visible)
                 shell.sync();
+            else if (switching) {
+                auto it = std::find(shell.ids.begin(), shell.ids.end(), current);
+                if (it != shell.ids.end())
+                    shell.current = int(it - shell.ids.begin());
+            }
             lastSwitch = S_OK;
             if (afterDesktop && !visible) {
                 DWORD pid{};
@@ -775,6 +780,7 @@ struct Overview {
         } else if (++verifyAttempts && GetTickCount64() >= verifyUntil) {
             verifying = false;
             verifyExpired = true;
+            ++desktopTimeouts;
             afterDesktop = nullptr;
             KillTimer(w, 46);
             if (SUCCEEDED(lastSwitch))
@@ -971,13 +977,22 @@ struct Overview {
         queue();
     }
     bool switching = false, fullSlide = false;
-    int slideOverride = -1, deskPick = 0;
+    int slideOverride = -1, deskPick = 0, slideBase = 0;
+    unsigned chainedSwipes = 0, desktopTimeouts = 0;
+    int logicalDesktop() const {
+        if (verifying) {
+            auto it = std::find(shell.ids.begin(), shell.ids.end(), requested);
+            if (it != shell.ids.end())
+                return int(it - shell.ids.begin());
+        }
+        return shell.current;
+    }
     float projected(float delta, float speed) const {
         float projectedDelta = delta + std::clamp(speed, -4.f, 4.f) * .10f;
         if (std::abs(delta) < .065f || projectedDelta * delta <= 0)
             return 0;
-        return std::clamp(std::round(projectedDelta), -float(shell.current),
-                          float(shell.ids.size() - 1 - shell.current));
+        return std::clamp(std::round(projectedDelta), -float(slideBase),
+                          float(shell.ids.size() - 1 - slideBase));
     }
     void four(float delta, float velocity, bool end) {
         if (!switching) {
@@ -997,7 +1012,7 @@ struct Overview {
             desktopGoal = -1;
             activate = nullptr;
             slide = {};
-            deskPick = shell.current;
+            deskPick = slideBase = logicalDesktop();
             progress = {0, 0, 1};
             last = Clock::now();
             prepared = false;
@@ -1007,8 +1022,8 @@ struct Overview {
         }
         if (!fullSlide) {
             if (!end) {
-                deskPick = detent(shell.current - delta, deskPick, int(tabIds.size()));
-                float target = float(deskPick - shell.current);
+                deskPick = detent(slideBase - delta, deskPick, int(tabIds.size()));
+                float target = float(deskPick - slideBase);
                 if (slide.target != target) {
                     slide.target = target;
                     slide.v = 0;
@@ -1017,7 +1032,7 @@ struct Overview {
                 progress = {1, 0, 1};
                 desktopGoal = -1;
             } else {
-                desktopGoal = deskPick == shell.current ? -1 : deskPick;
+                desktopGoal = deskPick == logicalDesktop() ? -1 : deskPick;
                 progress.target = 0;
                 last = Clock::now();
             }
@@ -1028,13 +1043,14 @@ struct Overview {
         }
         dragging = true;
         gesture = 4;
-        float d = std::clamp(delta, -float(shell.current), float(shell.ids.size() - 1 - shell.current));
+        float d = std::clamp(delta, -float(slideBase), float(shell.ids.size() - 1 - slideBase));
         slide.p = d;
         slide.v = 0;
         progress.p = 1.f;
         if (end) {
             slide.target = projected(d, velocity);
-            desktopGoal = slide.target == 0 ? -1 : shell.current + int(slide.target);
+            deskPick = slideBase + int(slide.target);
+            desktopGoal = deskPick == logicalDesktop() ? -1 : deskPick;
             slide.v = std::clamp(velocity, -4.f, 4.f);
             if ((slide.target - d) * slide.v <= 0)
                 slide.v = 0;
@@ -1075,7 +1091,8 @@ struct Overview {
     }
     bool beginDesktopSlide(GUID id) {
         auto it = std::find(shell.ids.begin(), shell.ids.end(), id);
-        if (style.speed <= 0 || it == shell.ids.end() || shell.current < 0 || *it == shell.ids[shell.current])
+        if (style.speed <= 0 || it == shell.ids.end() || shell.current < 0 ||
+            *it == shell.ids[logicalDesktop()])
             return false;
         int dest = int(it - shell.ids.begin());
         if (mini.empty())
@@ -1093,7 +1110,8 @@ struct Overview {
         fullSlide = switching = visible = true;
         dragging = false;
         desktopGoal = dest;
-        slide = {0, 0, float(dest - shell.current)};
+        slideBase = logicalDesktop();
+        slide = {0, 0, float(dest - slideBase)};
         progress = {1, 0, 1};
         last = Clock::now();
         queue();
@@ -1137,7 +1155,7 @@ struct Overview {
         g.ctx->Clear(ColorF(0u, 0));
         tabs.clear();
         int count = int(shell.ids.size());
-        float cursor = std::clamp(float(shell.current) + slide.p, 0.f, float(count - 1));
+        float cursor = std::clamp(float(slideBase) + slide.p, 0.f, float(count - 1));
         if (fullSlide) {
             g.ctx->Clear(ColorF(0x11151du, 1.f));
             for (int i = 0; i < count; i++) {
@@ -1189,13 +1207,26 @@ struct Overview {
     }
 #include "quick.hpp"
 #include "return.hpp"
-    void takeoverGesture() {
-        if (switching && !dragging)
+    void takeoverGesture(int axis) {
+        if (!switching || dragging)
+            return;
+        if (axis != 4 || tabIds.empty() || tabIds != shell.ids) {
             hide();
+            return;
+        }
+        // Keep the same compositor and snapshot until the last swipe settles.
+        // Explorer may still report the initial desktop during this entire sequence.
+        ++chainedSwipes;
+        slideBase = deskPick = desktopGoal >= 0 ? desktopGoal : logicalDesktop();
+        desktopGoal = -1;
+        fullSlide = slideOverride < 0 ? option(L"General", L"FullSlide", 0) != 0 : slideOverride != 0;
+        slide = {};
+        progress = {1, 0, 1};
+        last = Clock::now();
     }
     void touch(int a, float delta, float velocity, bool end) {
         if (!end)
-            takeoverGesture();
+            takeoverGesture(a);
         if (a == 3) {
             quick(delta, end);
             return;

@@ -185,6 +185,9 @@ std::atomic<unsigned> reportCount{};
 std::atomic<bool> receivePad{}, padReady{};
 std::atomic<unsigned> repairs{}, packets{};
 unsigned resets{}, batches{}, worstWait{};
+std::atomic<ULONGLONG> lastReport{}, lastMulti{};
+ULONGLONG lastAxis{};
+unsigned stalledBatches{}, hiddenFrames{};
 bool registeredPad(HWND sink) {
     RAWINPUTDEVICE devices[32]{};
     UINT count = 32;
@@ -232,8 +235,13 @@ LRESULT CALLBACK inputProc(HWND h, UINT msg, WPARAM a, LPARAM b) {
                 screenReports = screenPad.reports;
                 if (n >= 3)
                     ++screenMulti;
-            } else
+            } else {
                 reportCount = pad.reports;
+                auto tick = GetTickCount64();
+                lastReport = tick;
+                if (n >= 3)
+                    lastMulti = tick;
+            }
             std::lock_guard lock(padLock);
             if (contactQueue.empty() && !PostMessage(host, touchBatch, 0, 0))
                 return;
@@ -461,18 +469,26 @@ void syncInput() {
             repairPad(rawWindow);
     }
 }
+unsigned liveRealigns = 0;
+bool shellHidden(HWND h) {
+    DWORD cloak{};
+    return h && SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloak, sizeof cloak)) &&
+           (cloak & DWM_CLOAKED_SHELL);
+}
 void syncOverlay() {
     auto &v = overview;
     // The HID sink must remain recoverable even if Explorer is unavailable.
     syncInput();
-    if (v.visible)
+    if (v.visible && !shellHidden(host) && !shellHidden(v.focus.window))
+        return;
+    if (v.visible && (!v.shell.api || !v.shell.m))
         return;
     if ((!v.shell.api || !v.shell.m) && FAILED(v.shell.sync()))
         return;
     com_ptr<Space> current;
     GUID id{};
     if (FAILED(v.shell.m->Current(current.put())) || !current || FAILED(current->Id(&id))) {
-        if (FAILED(v.shell.sync()))
+        if (v.visible || FAILED(v.shell.sync()))
             return;
         id = v.shell.ids[v.shell.current];
     }
@@ -488,6 +504,10 @@ void syncOverlay() {
         DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloak, sizeof cloak);
         if (cloak & DWM_CLOAKED_SHELL) {
             HRESULT hr = v.shell.api->MoveWindowToDesktop(h, id);
+            if (SUCCEEDED(hr) && v.visible) {
+                ++liveRealigns;
+                v.queue();
+            }
             TraceLoggingWrite(provider, "RealignOverlay", TraceLoggingInt32(hr, "HRESULT"));
         }
     }
@@ -521,6 +541,24 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 return screenMulti.load();
             case 11:
                 return shellRouted;
+            case 17:
+                return lastReport ? GetTickCount64() - lastReport.load() : 0;
+            case 18:
+                return lastMulti ? GetTickCount64() - lastMulti.load() : 0;
+            case 19:
+                return lastAxis ? GetTickCount64() - lastAxis : 0;
+            case 20:
+                return stalledBatches;
+            case 21:
+                return hiddenFrames;
+            case 13:
+                return v.chainedSwipes;
+            case 14:
+                return v.desktopTimeouts;
+            case 15:
+                return liveRealigns;
+            case 16:
+                return shellHidden(w);
             case 12:
                 return receiveScreen ? 1 : 0;
             case 8:
@@ -650,6 +688,10 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         case FRAME: {
             bool first = !IsWindowVisible(w);
             v.frame();
+            if (first && v.visible && shellHidden(w)) {
+                ++hiddenFrames;
+                syncOverlay();
+            }
             opened = v.visible && !v.closing && !v.launching && !v.returning;
             frames++;
             if (touchPending && v.visible) {
@@ -691,6 +733,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 ++batches;
                 auto delay = GetTickCount64() - framesIn.front().time;
                 worstWait = std::max(worstWait, unsigned(delay));
+                if (delay >= 250)
+                    ++stalledBatches;
                 if (delay >= 50)
                     TraceLoggingWrite(provider, "TouchBacklog", TraceLoggingUInt64(delay, "QueuedMs"),
                                       TraceLoggingUInt32(unsigned(framesIn.size()), "Frames"));
@@ -715,19 +759,10 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                     (mask != gesture.ids || n != gesture.contacts || (v.dragging && !IsWindowVisible(w))))
                     resetPadInteraction();
                 if (n >= 3 && gesture.fingers < 3) {
-                    DWORD cloak{};
-                    DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloak, sizeof cloak);
-                    if (cloak & DWM_CLOAKED_SHELL) {
-                        if (v.visible) {
-                            v.activate = nullptr;
-                            v.desktopGoal = -1;
-                            v.exitDesktop = {};
-                            v.hide();
-                        }
-                        syncOverlay();
-                    }
-                    if (!v.visible && v.dragging)
+                    if (v.dragging && !gesture.axis)
                         resetPadInteraction();
+                    if (shellHidden(w))
+                        syncOverlay();
                 }
                 static float dist = .28f;
                 static bool once = false;
@@ -744,14 +779,15 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                                  touchPending = true;
                                  latestTouch = Clock::now();
                                  axes[axis]++;
+                                 lastAxis = GetTickCount64();
                                  if (!v.visible)
                                      triggered = Clock::now();
                                  if (!end && (v.closing || v.launching || (v.returning && v.handoff > 0)) &&
                                      !v.dragging) {
                                      v.hide();
                                  }
-                                 if (!end && v.switching && !v.dragging)
-                                     v.takeoverGesture();
+                                 if (!end && axis <= 2)
+                                     v.takeoverGesture(axis);
                                  if (axis == 2) {
                                      if (end && d < -.19f) {
                                          if (v.visible)
@@ -1011,7 +1047,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                     }
             }
             if (a == 43 && touching) {
-                if (!v.visible && !v.verifying)
+                if (!v.verifying)
                     syncOverlay();
                 else
                     syncInput();

@@ -15,6 +15,111 @@ int main(int argc, char **argv) {
     if (!host || FAILED(v.shell.connect()) || FAILED(v.shell.sync()) ||
         (argc == 1 && v.shell.spaces.size() < 2))
         return 1;
+    if (argc == 2 && std::string(argv[1]) == "rapid") {
+        auto ids = v.shell.ids;
+        if (ids.size() < 3)
+            return 70;
+        GUID original = ids[v.shell.current];
+        touching = true;
+        auto waitFor = [&](GUID id) {
+            for (int i = 0; i < 100; ++i) {
+                if (SUCCEEDED(v.shell.sync()) && v.shell.ids[v.shell.current] == id)
+                    return true;
+                Sleep(25);
+            }
+            return false;
+        };
+        auto pump = [&](int ms) {
+            auto until = GetTickCount64() + ms;
+            do {
+                if (v.queued)
+                    v.frame();
+                if (v.verifying)
+                    SendMessage(host, WM_TIMER, 46, 0);
+                Sleep(5);
+            } while (GetTickCount64() < until && (v.queued || v.verifying));
+        };
+        bool ok = true;
+        for (int phase : {0, 1, 2, 3}) {
+            int mode = phase % 2;
+            v.slideOverride = mode;
+            for (int sign : {1, -1}) {
+                int from = sign == 1 ? 0 : 2;
+                if (!ok)
+                    break;
+                if (v.shell.ids[v.shell.current] != ids[from])
+                    v.shell.selectDesktop(ids[from]);
+                if (!waitFor(ids[from])) {
+                    ok = false;
+                    break;
+                }
+                syncOverlay();
+                v.warm();
+                for (int i = 1; i <= 2; i++) {
+                    float dx = sign * (mode ? -1 : 1) * option(L"General", L"Distance", 28, 10, 90) * .008f;
+                    auto t = GetTickCount64();
+                    contactQueue = {{4, .5f, .5f, 15, t},
+                                    {4, .5f + dx, .5f, 15, t},
+                                    {3, .5f, .5f, 7, t},
+                                    {0, 0, 0, 0, t}};
+                    SendMessage(host, touchBatch, 0, 0);
+                    printf("mode=%d from=%d step=%d target=%d expected=%d\n", mode, from + 1, i,
+                           v.desktopGoal + 1, from + sign * i + 1);
+                    ok &= v.desktopGoal == from + sign * i;
+                    if (i == 1 && phase >= 2) {
+                        auto deadline = GetTickCount64() + 2200;
+                        while (v.queued && !v.verifying && GetTickCount64() < deadline) {
+                            v.frame();
+                            Sleep(3);
+                        }
+                        ok &= v.verifying;
+                    } else
+                        pump(i == 1 ? 45 : 3200);
+                }
+                ok &= !v.visible && !v.verifying && SUCCEEDED(v.shell.sync()) &&
+                      v.shell.ids[v.shell.current] == ids[from + 2 * sign];
+                syncOverlay();
+                auto t = GetTickCount64();
+                contactQueue = {{3, .5f, .8f, 7, t}, {3, .5f, .25f, 7, t}};
+                SendMessage(host, touchBatch, 0, 0);
+                v.frame();
+                DwmFlush();
+                DWORD cloak = 0;
+                DwmGetWindowAttribute(host, DWMWA_CLOAKED, &cloak, sizeof cloak);
+                printf("arrived=%d overview=%d cloak=%lu axis=%d\n", v.shell.current + 1,
+                       IsWindowVisible(host), cloak, gesture.axis);
+                ok &= gesture.axis == 1 && v.visible && IsWindowVisible(host) && !cloak;
+                if (phase == 3 && sign == -1 && ok) {
+                    // An external switch can cloak a still-visible gesture host.
+                    v.shell.selectDesktop(ids[1]);
+                    ok &= waitFor(ids[1]);
+                    for (int j = 0; j < 30 && !shellHidden(host); j++)
+                        Sleep(10);
+                    if (!shellHidden(host)) {
+                        v.shell.api->MoveWindowToDesktop(host, ids[0]);
+                        for (int j = 0; j < 30 && !shellHidden(host); j++)
+                            Sleep(10);
+                    }
+                    bool hidden = shellHidden(host);
+                    SendMessage(host, WM_TIMER, 43, 0);
+                    for (int j = 0; j < 40 && shellHidden(host); j++)
+                        Sleep(10);
+                    DwmFlush();
+                    printf("external hidden=%d recovered=%d live=%u\n", hidden, !shellHidden(host),
+                           liveRealigns);
+                    ok &= !shellHidden(host) && v.dragging && gesture.axis == 1;
+                }
+                gesture = {};
+                v.desktopGoal = -1;
+                v.hide();
+            }
+        }
+        if (v.shell.ids[v.shell.current] != original)
+            v.shell.selectDesktop(original);
+        bool restored = waitFor(original);
+        printf("rapid=%d restored=%d\n", ok, restored);
+        return ok && restored ? 0 : 71;
+    }
     if (argc == 2 && std::string(argv[1]) == "insert") {
         v.warm();
         v.open(false, true);
