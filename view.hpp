@@ -114,8 +114,6 @@ struct Overview {
             it->q->raise(w);
         for (auto &path : shell.walls) {
             gpu.picture(path, 440);
-            if (option(L"General", L"FullSlide", 0))
-                gpu.picture(path, gpu.width);
         }
     }
     wstring filter;
@@ -318,7 +316,56 @@ struct Overview {
                 }
     }
 #include "groups.hpp"
+    Spring scroll{};
+    float scrollMax = 0, wheelCarry = 0, barCarry = 0;
+    bool horizontal = false;
+    int firstTab = 0, tabCapacity = 1;
+    std::vector<Box> tabClose;
+    void revealSelected() {
+        if (scrollMax <= 0 || !chosen())
+            return;
+        auto b = shown[selected]->to;
+        float start = horizontal ? b.x : b.y;
+        float end = start + (horizontal ? b.w : b.h);
+        float edge = (style.previews() ? 166.f : 86.f) * k;
+        float low = horizontal ? 0.f : (style.showBar() && !style.bar ? edge : 0) + 40 * k;
+        float high = horizontal ? W : H - (style.showBar() && style.bar ? edge : 0) - 40 * k;
+        if (start < scroll.target + low)
+            scroll.target = start - low;
+        else if (end > scroll.target + high)
+            scroll.target = end - high;
+        scroll.target = std::clamp(scroll.target, 0.f, scrollMax);
+    }
+    void wheel(float delta, float x, float y) {
+        if (!visible || switching || launching || returning || closing || dragging || moving >= 0)
+            return;
+        bool overBar =
+            !quickActive && std::any_of(tabs.begin(), tabs.end(), [&](Box b) { return b.has(x, y); });
+        if (!overBar && !quickActive && scrollMax > 0) {
+            scroll.target = std::clamp(scroll.target + delta * 132 * k, 0.f, scrollMax);
+            keyboardOwnsSelection();
+            queue();
+            return;
+        }
+        float &carry = overBar ? barCarry : wheelCarry;
+        carry += delta;
+        int steps = int(carry);
+        carry -= steps;
+        if (!steps)
+            return;
+        if (overBar)
+            firstTab = std::clamp(firstTab + steps, 0, std::max(0, int(shell.ids.size()) - tabCapacity));
+        else if (quickActive)
+            quickMove(steps);
+        else if (!shown.empty()) {
+            selected = std::clamp(selected + steps, 0, int(shown.size()) - 1);
+            keyboardOwnsSelection();
+        }
+        queue();
+    }
     void layout(bool animate) {
+        scrollMax = 0;
+        horizontal = style.layout == 1;
         groups.clear();
         auto keep = chosen();
         shown.clear();
@@ -333,8 +380,10 @@ struct Overview {
             }
         }
         int n = int(shown.size());
-        if (!n)
+        if (!n) {
+            scroll = {};
             return;
+        }
         if (style.grouped)
             collectGroups();
         restoreSelection(keep, 0);
@@ -342,6 +391,23 @@ struct Overview {
         float gap = style.gap * k, top = (style.showBar() && !style.bar ? reserved : 42) * k,
               bottom = (style.showBar() && style.bar ? reserved : 44) * k;
         float h = H - top - bottom, margin = std::min(W * .07f, 1.7f * gap), width = W - 2 * margin;
+        int total = groups.empty() ? n : int(groups.size());
+        int across = std::max(1, int(width / (260 * k)));
+        if (!groups.empty())
+            horizontal = false;
+        if (horizontal)
+            scrollMax = std::max(0.f, n * 260 * k - width);
+        else
+            scrollMax = std::max(
+                0.f, ((total + (style.layout == 2 ? 1 : across) - 1) / (style.layout == 2 ? 1 : across)) *
+                             178 * k -
+                         h);
+        if (horizontal)
+            width += scrollMax;
+        else
+            h += scrollMax;
+        scroll.p = std::clamp(scroll.p, 0.f, scrollMax);
+        scroll.target = std::clamp(scroll.target, 0.f, scrollMax);
         if (!groups.empty()) {
             snapTitle = option(L"General", L"English", 0) ? L"Snap group   ·   " : L"贴靠组   ·   ";
             arrangeGroups(margin, top, width, std::max(1.f, h));
@@ -396,7 +462,8 @@ struct Overview {
                     float size = .84f + .15f * float((first + j + 2) % 3) / 2;
                     rw *= size;
                     rh *= size;
-                    y += ((j + row) % 2 ? .85f : .15f) * (ch - gy - header - rh);
+                    y = top + row * ch + gy * .5f +
+                        ((j + row) % 2 ? .85f : .15f) * std::max(0.f, ch - gy - header - rh);
                 }
                 a.prior = a.content;
                 a.to = {x + (cell - rw) / 2, y + (style.above() ? header : 0), rw, rh};
@@ -521,7 +588,11 @@ struct Overview {
         alt = a;
         blockAltRelease = false;
         afterDesktop = nullptr;
+        scroll = {};
+        firstTab = 0;
+        wheelCarry = barCarry = 0;
         style.load(a);
+        readFluent();
         filter.clear();
         activate = nullptr;
         desktopGoal = -1;
@@ -616,6 +687,8 @@ struct Overview {
             layout(false);
             selected = int(std::find(shown.begin(), shown.end(), current) - shown.begin());
         }
+        revealSelected();
+        scroll.p = scroll.target;
         progress = {0, 0, 1};
         opening = !manual;
         enterTime = 0;
@@ -678,9 +751,8 @@ struct Overview {
         commitForeground = GetForegroundWindow();
         // Transfer an actual click while this window still owns the foreground.
         // Keep the live DWM preview on top for the remainder of its transition.
-        if (activate && commitForeground == w && IsWindowEnabled(activate) && !IsIconic(activate)) {
-            SetForegroundWindow(activate);
-        }
+        if (activate && IsWindowEnabled(activate))
+            focusTarget(activate);
         if (activate && exitDuration && exitStart > .6f) {
             auto q = shown[selected];
             RECT r{};
@@ -804,6 +876,7 @@ struct Overview {
     DWORD focusTime{}, focusPid{}, focusThread{};
     ULONGLONG focusDeadline{};
     int attempts{};
+    unsigned focusMisses{};
     HRESULT lastActivation = S_FALSE;
     void cancelFocus() {
         pending = nullptr;
@@ -814,19 +887,22 @@ struct Overview {
         HWND current = GetForegroundWindow();
         LASTINPUTINFO info{sizeof info};
         GetLastInputInfo(&info);
-        if (!pending || (visible && !launching) || GetWindowThreadProcessId(pending, &pid) != focusThread ||
-            pid != focusPid || !IsWindowVisible(pending) || GetTickCount64() > focusDeadline ||
+        if (pending && GetTickCount64() > focusDeadline && current != pending && info.dwTime == focusTime)
+            ++focusMisses;
+        if (!pending || (visible && !launching && !closing) ||
+            GetWindowThreadProcessId(pending, &pid) != focusThread || pid != focusPid ||
+            !IsWindowVisible(pending) || GetTickCount64() > focusDeadline ||
             (current == pending && !IsIconic(pending)) || info.dwTime != focusTime ||
             (current && current != previousForeground && current != w && current != pending)) {
             cancelFocus();
             return;
         }
         // Never reissue a restore or change the destination to a sibling.
-        if (!IsIconic(pending) && attempts < 2 && current != pending) {
+        if (!IsIconic(pending) && attempts < 4 && current != pending) {
             ++attempts;
-            if (!SetForegroundWindow(pending) && GetForegroundWindow() == current &&
-                IsWindowEnabled(pending) && GetAncestor(pending, GA_ROOTOWNER) == pending &&
-                GetLastActivePopup(pending) == pending)
+            SetForegroundWindow(pending);
+            if (attempts == 2 && GetForegroundWindow() == current && IsWindowEnabled(pending) &&
+                GetAncestor(pending, GA_ROOTOWNER) == pending && GetLastActivePopup(pending) == pending)
                 lastActivation = shell.activateView(pending);
         }
     }
@@ -854,7 +930,7 @@ struct Overview {
         LASTINPUTINFO info{sizeof info};
         GetLastInputInfo(&info);
         focusTime = info.dwTime;
-        focusDeadline = GetTickCount64() + 200;
+        focusDeadline = GetTickCount64() + 480;
         pending = target;
         attempts = 1;
         if (IsIconic(target))
@@ -888,7 +964,8 @@ struct Overview {
             auto it = std::find_if(shown.begin(), shown.end(), [&](auto q) { return q->hwnd == activate; });
             DWORD pid{};
             auto thread = GetWindowThreadProcessId(activate, &pid);
-            if (it != shown.end() && (*it)->ownerPid == pid && (*it)->ownerThread == thread)
+            if (it != shown.end() && (*it)->ownerPid == pid && (*it)->ownerThread == thread &&
+                pending != activate)
                 focusTarget(activate);
             else if (returning && thread)
                 focusTarget(activate);
@@ -910,6 +987,7 @@ struct Overview {
         cancelHover();
         snapQuick = false;
         KillTimer(w, 81);
+        clearPlate();
         quickActive = false;
         prepared = false;
         queued = false;
@@ -943,12 +1021,13 @@ struct Overview {
         if (shown.empty())
             return;
         selected = (selected + int(shown.size()) + d) % int(shown.size());
+        revealSelected();
         queue();
     }
     void arrow(int key) {
         blockAltRelease = false;
         keyboardOwnsSelection();
-        bool horizontal = key == VK_LEFT || key == VK_RIGHT;
+        bool sideways = key == VK_LEFT || key == VK_RIGHT;
         int sign = (key == VK_LEFT || key == VK_UP) ? -1 : 1;
         if (quickActive) {
             quickMove(sign);
@@ -964,8 +1043,8 @@ struct Overview {
         for (int i = 0; i < int(shown.size()); i++) {
             auto dst = shown[i]->to;
             float x = dst.x - src.x + (dst.w - src.w) * .5f, y = dst.y - src.y + (dst.h - src.h) * .5f;
-            float along = sign * (horizontal ? x : y), across = std::abs(horizontal ? y : x);
-            if (along < .5f * (horizontal ? std::min(src.w, dst.w) : std::min(src.h, dst.h)))
+            float along = sign * (sideways ? x : y), across = std::abs(sideways ? y : x);
+            if (along < .5f * (sideways ? std::min(src.w, dst.w) : std::min(src.h, dst.h)))
                 continue;
             float score = along + across * 2.5f;
             if (score < best) {
@@ -974,11 +1053,12 @@ struct Overview {
             }
         }
         selected = target;
+        revealSelected();
         queue();
     }
-    bool switching = false, fullSlide = false;
-    int slideOverride = -1, deskPick = 0, slideBase = 0;
-    unsigned chainedSwipes = 0, desktopTimeouts = 0;
+    bool switching = false;
+    int slideBase = 0;
+    unsigned desktopTimeouts = 0;
     int logicalDesktop() const {
         if (verifying) {
             auto it = std::find(shell.ids.begin(), shell.ids.end(), requested);
@@ -986,81 +1066,6 @@ struct Overview {
                 return int(it - shell.ids.begin());
         }
         return shell.current;
-    }
-    float projected(float delta, float speed) const {
-        float projectedDelta = delta + std::clamp(speed, -4.f, 4.f) * .10f;
-        if (std::abs(delta) < .065f || projectedDelta * delta <= 0)
-            return 0;
-        return std::clamp(std::round(projectedDelta), -float(slideBase),
-                          float(shell.ids.size() - 1 - slideBase));
-    }
-    void four(float delta, float velocity, bool end) {
-        if (!switching) {
-            if (end || visible)
-                return;
-            if (!prepared)
-                warm();
-            if (FAILED(shell.sync()) || shell.current < 0 || shell.spaces.size() < 2)
-                return;
-            fullSlide = slideOverride < 0 ? option(L"General", L"FullSlide", 0) != 0 : slideOverride != 0;
-            if (mini.empty())
-                miniatures();
-            backdrop(w, 0);
-            previousMaterial = 0;
-            readFluent();
-            switching = visible = true;
-            desktopGoal = -1;
-            activate = nullptr;
-            slide = {};
-            deskPick = slideBase = logicalDesktop();
-            progress = {0, 0, 1};
-            last = Clock::now();
-            prepared = false;
-            filter.clear();
-            tabs.clear();
-            tabIds = shell.ids;
-        }
-        if (!fullSlide) {
-            if (!end) {
-                deskPick = detent(slideBase - delta, deskPick, int(tabIds.size()));
-                float target = float(deskPick - slideBase);
-                if (slide.target != target) {
-                    slide.target = target;
-                    slide.v = 0;
-                    last = Clock::now();
-                }
-                progress = {1, 0, 1};
-                desktopGoal = -1;
-            } else {
-                desktopGoal = deskPick == logicalDesktop() ? -1 : deskPick;
-                progress.target = 0;
-                last = Clock::now();
-            }
-            dragging = !end;
-            gesture = end ? 0 : 4;
-            queue();
-            return;
-        }
-        dragging = true;
-        gesture = 4;
-        float d = std::clamp(delta, -float(slideBase), float(shell.ids.size() - 1 - slideBase));
-        slide.p = d;
-        slide.v = 0;
-        progress.p = 1.f;
-        if (end) {
-            slide.target = projected(d, velocity);
-            deskPick = slideBase + int(slide.target);
-            desktopGoal = deskPick == logicalDesktop() ? -1 : deskPick;
-            slide.v = std::clamp(velocity, -4.f, 4.f);
-            if ((slide.target - d) * slide.v <= 0)
-                slide.v = 0;
-            progress.target = fullSlide ? 1.f : 0.f;
-            progress.v = 0;
-            dragging = false;
-            gesture = 0;
-            last = Clock::now();
-        }
-        queue();
     }
     // Source and destination clipping must advance together as the seam crosses each window.
     bool drawDesktopWindow(Mini &m, Box page, float opacity) {
@@ -1107,7 +1112,7 @@ struct Overview {
         tabIds = shell.ids;
         for (auto &m : mini)
             m.onScreen = true;
-        fullSlide = switching = visible = true;
+        switching = visible = true;
         dragging = false;
         desktopGoal = dest;
         slideBase = logicalDesktop();
@@ -1118,45 +1123,18 @@ struct Overview {
         return true;
     }
     void renderSwitch(float dt) {
-        bool settling = !dragging;
-        if (!fullSlide) {
-            bool sliding = slide.step(dt, 62, 1.f);
-            if (std::abs(slide.p - slide.target) < .007f) {
-                slide.p = slide.target;
-                slide.v = 0;
-                sliding = false;
-            }
-            if (sliding)
-                queue();
-            else if (settling) {
-                progress.step(dt, 50, 1.f);
-                if (progress.p < .035f) {
-                    if (desktopGoal >= 0 && desktopGoal < int(tabIds.size()) &&
-                        beginDesktopSlide(tabIds[desktopGoal]))
-                        return;
-                    hide();
-                    return;
-                }
-                queue();
-            }
-        } else if (settling) {
-            bool active = slide.step(dt, 32, 1.f);
-            if (fullSlide || std::abs(slide.p - slide.target) < .07f)
-                active |= progress.step(dt, 38, 1.f);
-            if (!active || (!fullSlide && progress.p < .025f) ||
-                (fullSlide && std::abs(slide.p - slide.target) * W < .85f)) {
-                hide();
-                return;
-            }
-            queue();
+        if (!slide.step(dt, 32, 1.f) || std::abs(slide.p - slide.target) * W < .85f) {
+            hide();
+            return;
         }
+        queue();
         auto &g = gpu;
         g.ctx->BeginDraw();
         g.ctx->Clear(ColorF(0u, 0));
         tabs.clear();
         int count = int(shell.ids.size());
         float cursor = std::clamp(float(slideBase) + slide.p, 0.f, float(count - 1));
-        if (fullSlide) {
+        {
             g.ctx->Clear(ColorF(0x11151du, 1.f));
             for (int i = 0; i < count; i++) {
                 float x = std::round((i - cursor) * W);
@@ -1167,72 +1145,20 @@ struct Overview {
                     if (m.id == shell.ids[i])
                         drawDesktopWindow(m, page, 1);
             }
-        } else {
-            float alpha = std::clamp(progress.p, 0.f, 1.f);
-            int cols = std::min(count, std::max(1, int(W * .9f / (104 * k))));
-            int rows = (count + cols - 1) / cols;
-            float cell = std::min(222 * k, W * .9f / cols);
-            float h = std::min(cell * H / W * .85f, std::max(12 * k, H * .78f / rows - 42 * k));
-            float pitch = h + 56 * k, top = H - std::max(16 * k, H * .032f) - pitch * rows;
-            float left = (W - cell * cols) * .5f;
-            g.box({left - 8 * k, top - 10 * k, cell * cols + 16 * k, pitch * rows + 13 * k}, 12 * k,
-                  quickLight ? 0xf3f3f3 : 0x2c2c2c, .99f * alpha);
-            for (int i = 0; i < count; i++) {
-                float rowLeft = (W - std::min(cols, count - (i / cols) * cols) * cell) * .5f;
-                Box pic{rowLeft + (i % cols) * cell + 13 * k, top + (i / cols) * pitch + 8 * k, cell - 26 * k,
-                        h};
-                tabs.push_back({pic.x - 8 * k, pic.y - 8 * k, pic.w + 16 * k, h + 46 * k});
-                g.box(tabs.back(), 8 * k, 0xffffff, (quickLight ? .7f : .055f) * alpha);
-                g.box(pic, 5 * k, 0x3c404a, alpha);
-                g.cover(g.picture(shell.walls[i], 440), pic, alpha);
-                for (auto &m : mini)
-                    if (m.id == shell.ids[i])
-                        drawDesktopWindow(m, pic, alpha);
-                UINT ink = quickLight ? 0x181818 : 0xffffff;
-                if (!xamlCaption(focus.motion, shell.names[i].c_str(), pic.x / k, (pic.y + h) / k + 8,
-                                 pic.w / k, ink, -alpha))
-                    g.label(shell.names[i], {pic.x, pic.y + h, pic.w, 36 * k}, alpha, true, ink);
-            }
-            int from = int(cursor), to = std::min(count - 1, from + 1);
-            focusFrame(mix(tabs[from], tabs[to], cursor - from), alpha, tabs[deskPick], 190);
-            auto pick = tabs[deskPick];
-            g.box({pick.x + pick.w * .5f - 12 * k, pick.y + pick.h - 5 * k, 24 * k, 3 * k}, 1.5f * k,
-                  quickAccent, alpha);
         }
         g.finish();
         if (!IsWindowVisible(w))
             ShowWindow(w, SW_SHOWNOACTIVATE);
-        if (!fullSlide)
-            focus.reveal();
     }
 #include "quick.hpp"
 #include "return.hpp"
-    void takeoverGesture(int axis) {
-        if (!switching || dragging)
-            return;
-        if (axis != 4 || tabIds.empty() || tabIds != shell.ids) {
-            hide();
-            return;
-        }
-        // Keep the same compositor and snapshot until the last swipe settles.
-        // Explorer may still report the initial desktop during this entire sequence.
-        ++chainedSwipes;
-        slideBase = deskPick = desktopGoal >= 0 ? desktopGoal : logicalDesktop();
-        desktopGoal = -1;
-        fullSlide = slideOverride < 0 ? option(L"General", L"FullSlide", 0) != 0 : slideOverride != 0;
-        slide = {};
-        progress = {1, 0, 1};
-        last = Clock::now();
-    }
     void touch(int a, float delta, float velocity, bool end) {
-        if (!end)
-            takeoverGesture(a);
+        if (a != 1 && a != 3)
+            return;
+        if (!end && switching && !dragging)
+            hide();
         if (a == 3) {
             quick(delta, end);
-            return;
-        }
-        if (a == 4) {
-            four(delta, velocity, end);
             return;
         }
         if (switching || moving >= 0)
@@ -1272,6 +1198,8 @@ struct Overview {
         }
         queue();
     }
+    UINT surface() const { return quickLight ? 0xf7f7f7 : 0x202020; }
+    UINT inkColor() const { return quickLight ? 0x191919 : 0xffffff; }
     void frame() {
         queued = false;
         if (!visible)
@@ -1318,6 +1246,10 @@ struct Overview {
                 active = progress.step(dt, style.speed, style.damping);
             }
             active |= slide.step(dt, style.speed, style.damping);
+            if (style.speed > 0)
+                active |= scroll.step(dt, 36, 1);
+            else
+                scroll.p = scroll.target;
             active |= reflow.step(dt, style.speed, style.damping);
             if (!progress.target && progress.p <= .028f) {
                 hide();
@@ -1338,15 +1270,19 @@ struct Overview {
         }
         int effect = (style.material >= 2 && style.material <= 4 && p < .105f) ? 0 : style.material;
         if (previousMaterial != effect) {
+            BOOL dark = !quickLight;
+            DwmSetWindowAttribute(w, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
             backdrop(w, effect);
             previousMaterial = effect;
         }
         UINT color = std::array<UINT, 4>{0x65d6ff, 0xbba1ff, 0xffad81, 0x64ecc3}[style.accent];
         auto &g = gpu;
         g.ctx->BeginDraw();
-        g.ctx->Clear(ColorF(0x0c101c, style.material == 0   ? 0
-                                      : style.material == 5 ? p
-                                                            : style.opacity * .01f * p));
+        g.ctx->Clear(ColorF(style.material == 4 ? surface() : 0x0c101c,
+                            style.material == 4   ? style.opacity * .002f * p
+                            : style.material == 0 ? 0
+                            : style.material == 5 ? p
+                                                  : style.opacity * .01f * p));
         if (style.material == 7 && shell.current >= 0) {
             g.cover(g.picture(shell.walls[shell.current], g.width), wallpaperArea(), p);
             g.box({0, 0, W, H}, 0, 0x101223, p * style.opacity * .01f);
@@ -1355,7 +1291,7 @@ struct Overview {
             g.cover(g.picture(imagePath, g.width), {0, 0, W, H}, p);
             g.box({0, 0, W, H}, 0, 0x0c101c, p * .01f * style.opacity);
         }
-        drawGroups(p, color);
+
         float barAlpha = std::clamp((p - .12f) / .80f, 0.f, 1.f);
         barAlpha = barAlpha * barAlpha * (3 - 2 * barAlpha);
         RECT cardBounds{0, 0, LONG(W), LONG(H)};
@@ -1367,17 +1303,25 @@ struct Overview {
             else
                 cardBounds.top += clip;
         }
+        g.ctx->PushAxisAlignedClip(RectF(0, float(cardBounds.top), W, float(cardBounds.bottom)),
+                                   D2D1_ANTIALIAS_MODE_ALIASED);
+        drawGroups(p, color);
         auto textLabel = [&](const wstring &text, Box box, float opacity, bool center = true) {
             if (box.w <= 0 || opacity <= 0)
                 return;
             if (!focus.motion || box.h < 19 * k ||
                 !xamlCaption(focus.motion, text.c_str(), box.x / k, (box.y + box.h * .5f) / k - 10, box.w / k,
-                             0xffffff, center ? -opacity : opacity))
-                g.label(text, box, opacity, center);
+                             inkColor(), center ? -opacity : opacity))
+                g.label(text, box, opacity, center, inkColor());
         };
         for (int i = 0; i < int(shown.size()); i++) {
             auto &a = *shown[i];
-            auto b = mix(a.prior, a.to, reflow.p);
+            Box dest = a.to;
+            if (horizontal)
+                dest.x -= scroll.p;
+            else
+                dest.y -= scroll.p;
+            auto b = mix(a.prior, dest, reflow.p);
             float opacity = 1;
             if (closing && activate && !externalExit && a.exitAnchor.w > 0) {
                 float blend = std::clamp(p / std::max(.001f, exitStart), 0.f, 1.f);
@@ -1436,31 +1380,44 @@ struct Overview {
             a.labelBox = {};
             a.hit = b;
             float radius = std::min(style.round * k, b.h * .18f);
-            if (alpha > 0) {
+            if (alpha > 0 && b.y + b.h > cardBounds.top && b.y < cardBounds.bottom && b.x + b.w > 0 &&
+                b.x < W) {
                 for (int j = 3; j > 0; j--) {
                     float f = j * 2 * k;
                     g.box({tile.x - f, tile.y - f * .2f, tile.w + 2 * f, tile.h + 1.6f * f}, radius + f, 0,
                           .08f * alpha);
                 }
-                g.box(tile, radius, 0x151722, (attached || style.cards ? .93f : .44f) * alpha);
-                g.box(tile, radius, sel ? color : 0xffffff, (sel ? .96f : .26f) * alpha, sel ? 2.4f * k : k);
+                if (style.cards && style.layout != 4) {
+                    g.box(tile, radius, surface(), (style.material == 4 ? .44f : .72f) * alpha);
+                    g.box(tile, radius, sel ? color : 0xffffff, (sel ? .96f : .16f) * alpha, sel ? 2 * k : k);
+                } else if (sel) {
+                    g.box({b.x + b.w * .5f - 15 * k, b.y + b.h + 2 * k, 30 * k, 3 * k}, 1.5f * k, quickAccent,
+                          alpha);
+                }
                 if (title > 10 * k) {
                     float gap = attached ? 0.f : 4 * k;
                     Box caption{b.x, style.above() ? b.y - title - gap : b.y + b.h + gap, b.w, title};
                     a.labelBox = caption;
-                    if (style.caption == 0)
-                        g.box(caption, title * .5f, 0x0d111b, .70f * alpha);
+                    if (style.caption == 0 || !style.cards || style.layout == 4)
+                        g.box(caption, style.caption == 0 ? title * .5f : 6 * k, surface(), .67f * alpha);
                     float icon =
                         (a.icon && style.icons && caption.w > 64 * k) ? std::min(title * .78f, 20 * k) : 0;
                     if (icon)
                         g.cover(a.icon.get(), {caption.x + 6 * k, caption.y + (title - icon) / 2, icon, icon},
                                 alpha);
-                    float closeWidth = style.closeButton && caption.w >= 52 * k ? 30 * k : 0.f;
-                    textLabel(
-                        a.name,
-                        {caption.x + 10 * k + icon, caption.y, caption.w - 18 * k - icon - closeWidth, title},
-                        alpha, !attached);
-                    if (closeWidth) {
+                    float closeWidth =
+                        style.closeButton && style.above() && caption.w >= 52 * k ? 30 * k : 0.f;
+                    bool labelVisible =
+                        caption.y >= cardBounds.top && caption.y + caption.h <= cardBounds.bottom &&
+                        (moving < 0 || i == moving || caption.y + caption.h < grip.y + dragY ||
+                         caption.y > grip.y + dragY + grip.h || caption.x + caption.w < grip.x + dragX ||
+                         caption.x > grip.x + dragX + grip.w);
+                    if (labelVisible)
+                        textLabel(a.name,
+                                  {caption.x + 10 * k + icon, caption.y,
+                                   caption.w - 18 * k - icon - closeWidth, title},
+                                  alpha, !attached);
+                    if (closeWidth && labelVisible) {
                         a.closeHit = {caption.x + caption.w - closeWidth, caption.y, closeWidth, title};
                         textLabel(L"×", a.closeHit, alpha);
                     }
@@ -1471,9 +1428,21 @@ struct Overview {
                 if (!a.thumb)
                     g.label(a.app, b, alpha);
             }
+            if (style.closeButton && !style.above() && alpha > .3f && b.w > 58 * k && b.h > 36 * k &&
+                b.y >= cardBounds.top && b.y + 30 * k <= cardBounds.bottom && moving < 0) {
+                a.closeHit = {b.x + b.w - 29 * k, b.y + 2 * k, 27 * k, 27 * k};
+                if (!xamlClose(focus.motion, a.closeHit.x / k, a.closeHit.y / k, alpha))
+                    textLabel(L"×", a.closeHit, alpha);
+            }
             if (a.hwnd == dismiss.hwnd) {
                 a.hit = {};
                 a.closeHit = {};
+            }
+            if (!closing && !dragging && moving < 0) {
+                float low = std::max(a.hit.y, float(cardBounds.top)),
+                      high = std::min(a.hit.y + a.hit.h, float(cardBounds.bottom));
+                a.hit.y = low;
+                a.hit.h = std::max(0.f, high - low);
             }
             if (a.thumb) {
                 DWM_THUMBNAIL_PROPERTIES prop{};
@@ -1485,12 +1454,19 @@ struct Overview {
                 DwmUpdateThumbnailProperties(a.thumb, &prop);
             }
         }
+        g.ctx->PopAxisAlignedClip();
         tabs.clear();
+        tabClose.clear();
         tabIds = shell.ids;
         if (style.showBar() && shell.current >= 0) {
             int n = int(shell.names.size());
             bool miniBar = style.previews();
-            float tw = std::min((miniBar ? 180 : 148) * k, W * .90f / (n + 1)),
+            tabCapacity = std::max(1, int(W * .90f / (124 * k)) - 1);
+            firstTab = std::clamp(firstTab, 0, std::max(0, n - tabCapacity));
+            if (!insertion)
+                firstTab = std::max(0, n - tabCapacity);
+            int count = std::min(tabCapacity, n);
+            float tw = std::min((miniBar ? 180 : 148) * k, W * .90f / (count + 1)),
                   th = miniBar ? 132 * k : 39 * k, sy = style.bar ? H - th - 15 * k : 18 * k;
             sy += (style.bar ? 1 : -1) * (th + (style.bar ? 20.f : 23.f) * k) * (1 - barAlpha);
             if (insertion < 1) {
@@ -1499,14 +1475,24 @@ struct Overview {
                     queue();
             }
             float grow = insertion >= 1 ? 1.f : overviewEase(focus.motion, insertion, false);
-            float slots = n + grow;
+            float slots = count + grow;
             float left = (W - slots * tw) / 2;
-            g.box({left - 6 * k, sy - 5 * k, slots * tw + 12 * k, th + 10 * k}, 16 * k, 0x10121b,
-                  .78f * barAlpha);
+            g.box({left - 6 * k, sy - 5 * k, slots * tw + 12 * k, th + 10 * k}, 16 * k, surface(),
+                  (style.material == 4 ? .52f : .77f) * barAlpha);
             for (int i = 0; i <= n; i++) {
                 bool adding = i < n && shell.ids[i] == newDesk && grow < 1;
                 float shift = i == n ? (1 - grow) * tw : 0;
-                Box t{left + i * tw - shift, sy, tw, th};
+                tabClose.push_back({});
+                if (i < n && (i < firstTab || i >= firstTab + count)) {
+                    tabs.push_back({});
+                    for (auto &m : mini)
+                        if (m.id == shell.ids[i]) {
+                            DWM_THUMBNAIL_PROPERTIES hideProps{DWM_TNP_VISIBLE};
+                            DwmUpdateThumbnailProperties(m.q->thumb, &hideProps);
+                        }
+                    continue;
+                }
+                Box t{left + (i == n ? count : i - firstTab) * tw - shift, sy, tw, th};
                 if (adding) {
                     t.y += (style.bar ? 1.f : -1.f) * 14 * k * (1 - grow);
                     g.box(t, 10 * k, color, .23f * grow * (1 - grow) * 4);
@@ -1543,6 +1529,12 @@ struct Overview {
                             }
                     t.h = 32 * k;
                 }
+                if (i < n && n > 1 && tw > 60 * k) {
+                    auto &box = tabClose.back();
+                    box = {t.x + tw - 32 * k, t.y + 2 * k, 28 * k, 28 * k};
+                    textLabel(L"×", box, barAlpha * .85f);
+                    t.w -= 30 * k;
+                }
                 textLabel(i < n ? shell.names[i] : L"＋", t, barAlpha * (adding ? grow : 1.f));
             }
         }
@@ -1550,7 +1542,7 @@ struct Overview {
             textLabel(L"没有匹配的窗口", {0, H / 2 - 20 * k, W, 40 * k}, p);
         if (!filter.empty()) {
             Box b{W * .35f, style.bar ? 0 : H - 40 * k, W * .3f, 38 * k};
-            g.box(b, 14 * k, 0x10121b, .9f * p);
+            g.box(b, 14 * k, surface(), .74f * p);
             textLabel(filter, b, p);
         }
         g.finish();

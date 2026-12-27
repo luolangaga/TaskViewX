@@ -1,4 +1,36 @@
 // Included in Overview. Keep gesture displacement separate from the selected integer index.
+// Limit the system backdrop to the switcher panel. Keep the rest of the host transparent.
+HWND plate{};
+void clearPlate() {
+    if (plate)
+        DestroyWindow(plate);
+    plate = nullptr;
+}
+bool quickPlate(Box b) {
+    if (!plate) {
+        plate = CreateWindowEx(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT, L"STATIC",
+            L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
+        if (!plate)
+            return false;
+        BOOL dark = !quickLight;
+        DwmSetWindowAttribute(plate, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
+        int mode = DWMSBT_MAINWINDOW;
+        if (FAILED(DwmSetWindowAttribute(plate, DWMWA_SYSTEMBACKDROP_TYPE, &mode, sizeof mode))) {
+            clearPlate();
+            return false;
+        }
+        MARGINS margins{-1};
+        DwmExtendFrameIntoClientArea(plate, &margins);
+        int round = DWMWCP_ROUND;
+        DwmSetWindowAttribute(plate, DWMWA_WINDOW_CORNER_PREFERENCE, &round, sizeof round);
+        RECT r{};
+        GetWindowRect(w, &r);
+        SetWindowPos(plate, w, r.left + int(b.x), r.top + int(b.y), int(b.w), int(b.h),
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    return true;
+}
 bool quickActive = false, quickTitle = true, quickStay = false, quickLight = false, quickDesktop = false;
 float quickScroll = 0, quickScale = 1, quickWidth = 284, offset = 0, quickBase = 0;
 Spring focusSpring{};
@@ -190,6 +222,7 @@ void finishQuick(bool commit) {
                 stopRepeat();
                 cancelHover();
                 focus.conceal();
+                clearPlate();
                 launching = true;
                 quickActive = dragging = false;
                 gesture = 0;
@@ -400,7 +433,7 @@ void renderQuick(float dt) {
         float t = i * k;
         g.box({panel.x - t, panel.y - t + 5 * k, width + 2 * t, height + 2 * t}, 12 * k + t, 0, .022f);
     }
-    g.box(panel, 12 * k, quickLight ? 0xf3f3f3 : 0x2c2c2c, .985f);
+    g.box(panel, 12 * k, surface(), quickPlate(panel) ? .38f : .96f);
     g.box(panel, 12 * k, ink, .14f, k);
     Box area{panel.x + pad - 3 * k, panel.y + pad - 3 * k, width - 2 * pad + 6 * k, ch + 6 * k};
     g.ctx->PushAxisAlignedClip(area.rect(), D2D1_ANTIALIAS_MODE_ALIASED);

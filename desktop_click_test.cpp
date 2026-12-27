@@ -15,110 +15,55 @@ int main(int argc, char **argv) {
     if (!host || FAILED(v.shell.connect()) || FAILED(v.shell.sync()) ||
         (argc == 1 && v.shell.spaces.size() < 2))
         return 1;
-    if (argc == 2 && std::string(argv[1]) == "rapid") {
-        auto ids = v.shell.ids;
-        if (ids.size() < 3)
-            return 70;
-        GUID original = ids[v.shell.current];
-        touching = true;
-        auto waitFor = [&](GUID id) {
-            for (int i = 0; i < 100; ++i) {
-                if (SUCCEEDED(v.shell.sync()) && v.shell.ids[v.shell.current] == id)
-                    return true;
-                Sleep(25);
-            }
-            return false;
-        };
-        auto pump = [&](int ms) {
-            auto until = GetTickCount64() + ms;
-            do {
-                if (v.queued)
-                    v.frame();
-                if (v.verifying)
-                    SendMessage(host, WM_TIMER, 46, 0);
-                Sleep(5);
-            } while (GetTickCount64() < until && (v.queued || v.verifying));
-        };
-        bool ok = true;
-        for (int phase : {0, 1, 2, 3}) {
-            int mode = phase % 2;
-            v.slideOverride = mode;
-            for (int sign : {1, -1}) {
-                int from = sign == 1 ? 0 : 2;
-                if (!ok)
-                    break;
-                if (v.shell.ids[v.shell.current] != ids[from])
-                    v.shell.selectDesktop(ids[from]);
-                if (!waitFor(ids[from])) {
-                    ok = false;
-                    break;
-                }
-                syncOverlay();
-                v.warm();
-                for (int i = 1; i <= 2; i++) {
-                    float dx = sign * (mode ? -1 : 1) * option(L"General", L"Distance", 28, 10, 90) * .008f;
-                    auto t = GetTickCount64();
-                    contactQueue = {{4, .5f, .5f, 15, t},
-                                    {4, .5f + dx, .5f, 15, t},
-                                    {3, .5f, .5f, 7, t},
-                                    {0, 0, 0, 0, t}};
-                    SendMessage(host, touchBatch, 0, 0);
-                    printf("mode=%d from=%d step=%d target=%d expected=%d\n", mode, from + 1, i,
-                           v.desktopGoal + 1, from + sign * i + 1);
-                    ok &= v.desktopGoal == from + sign * i;
-                    if (i == 1 && phase >= 2) {
-                        auto deadline = GetTickCount64() + 2200;
-                        while (v.queued && !v.verifying && GetTickCount64() < deadline) {
-                            v.frame();
-                            Sleep(3);
-                        }
-                        ok &= v.verifying;
-                    } else
-                        pump(i == 1 ? 45 : 3200);
-                }
-                ok &= !v.visible && !v.verifying && SUCCEEDED(v.shell.sync()) &&
-                      v.shell.ids[v.shell.current] == ids[from + 2 * sign];
-                syncOverlay();
-                auto t = GetTickCount64();
-                contactQueue = {{3, .5f, .8f, 7, t}, {3, .5f, .25f, 7, t}};
-                SendMessage(host, touchBatch, 0, 0);
-                v.frame();
-                DwmFlush();
-                DWORD cloak = 0;
-                DwmGetWindowAttribute(host, DWMWA_CLOAKED, &cloak, sizeof cloak);
-                printf("arrived=%d overview=%d cloak=%lu axis=%d\n", v.shell.current + 1,
-                       IsWindowVisible(host), cloak, gesture.axis);
-                ok &= gesture.axis == 1 && v.visible && IsWindowVisible(host) && !cloak;
-                if (phase == 3 && sign == -1 && ok) {
-                    // An external switch can cloak a still-visible gesture host.
-                    v.shell.selectDesktop(ids[1]);
-                    ok &= waitFor(ids[1]);
-                    for (int j = 0; j < 30 && !shellHidden(host); j++)
-                        Sleep(10);
-                    if (!shellHidden(host)) {
-                        v.shell.api->MoveWindowToDesktop(host, ids[0]);
-                        for (int j = 0; j < 30 && !shellHidden(host); j++)
-                            Sleep(10);
-                    }
-                    bool hidden = shellHidden(host);
-                    SendMessage(host, WM_TIMER, 43, 0);
-                    for (int j = 0; j < 40 && shellHidden(host); j++)
-                        Sleep(10);
-                    DwmFlush();
-                    printf("external hidden=%d recovered=%d live=%u\n", hidden, !shellHidden(host),
-                           liveRealigns);
-                    ok &= !shellHidden(host) && v.dragging && gesture.axis == 1;
-                }
-                gesture = {};
-                v.desktopGoal = -1;
-                v.hide();
-            }
+    if (argc == 2 && std::string(argv[1]) == "scroll") {
+        v.warm();
+        v.open(false, true);
+        if (v.shown.size() < 5)
+            return 80;
+        v.progress = {1, 0, 1};
+        v.style.grouped = false;
+        v.style.material = 4;
+        for (int layout : {0, 1, 2, 3, 4}) {
+            v.style.layout = layout;
+            v.layout(false);
+            v.frame();
+            v.wheel(100, 0, 0);
+            v.scroll.p = v.scroll.target;
+            v.frame();
+            if (v.scroll.target != v.scrollMax)
+                return 81;
+            v.wheel(-100, 0, 0);
+            v.scroll.p = v.scroll.target;
+            v.frame();
+            if (v.scroll.target != 0)
+                return 82;
+            printf("layout=%d extent=%.1f\n", layout, v.scrollMax);
         }
-        if (v.shell.ids[v.shell.current] != original)
-            v.shell.selectDesktop(original);
-        bool restored = waitFor(original);
-        printf("rapid=%d restored=%d\n", ok, restored);
-        return ok && restored ? 0 : 71;
+        v.hide();
+        return 0;
+    }
+    if (argc == 2 && (std::string(argv[1]) == "menu" || std::string(argv[1]) == "dialog")) {
+        v.warm();
+        v.open(false, true);
+        v.progress = {1, 0, 1};
+        v.frame();
+        RECT r{};
+        GetWindowRect(host, &r);
+        SetTimer(host, 990, 4500, [](HWND w, UINT, UINT_PTR id, DWORD) {
+            KillTimer(w, id);
+            PostQuitMessage(0);
+        });
+        int id = showFluent(host, {r.left + 380, r.top + 250}, false,
+                            {{9, L"左侧贴靠"},
+                             {10, L"右侧贴靠"},
+                             {0, L"移动到", {{100, L"桌面 2"}, {99, L"新建桌面"}}},
+                             {4, L"在所有桌面上显示此窗口"},
+                             {8, L"在所有桌面上显示此应用的窗口"},
+                             {5, L"关闭"}},
+                            std::string(argv[1]) == "dialog" ? L"删除此桌面？" : nullptr, true);
+        printf("menu id=%d\n", id);
+        v.hide();
+        return id < 0 ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "insert") {
         v.warm();
@@ -160,16 +105,20 @@ int main(int argc, char **argv) {
             v.layout(false);
             v.progress = {1, 0, 1};
             v.frame();
-            if(v.groups.empty()){
- auto mon=MonitorFromWindow(host,MONITOR_DEFAULTTOPRIMARY);
- std::vector<Overview::Tile> pair{{mon,{0,0,.5f,1}},{mon,{.5f,0,.5f,1}}};
- if(!v.completeTiles(pair))return 132;
- pair.pop_back();
- if(v.completeTiles(pair)||v.shown.size()!=v.items.size())return 133;
- printf("alt=%d no complete live set, individual windows=%zu; synthetic pair and single PASS\n",alt,v.shown.size());
- v.hide();
- continue;
- }
+            if (v.groups.empty()) {
+                auto mon = MonitorFromWindow(host, MONITOR_DEFAULTTOPRIMARY);
+                std::vector<Overview::Tile> pair{{mon, {0, 0, .5f, 1}}, {mon, {.5f, 0, .5f, 1}}};
+                if (!v.completeTiles(pair))
+                    return 132;
+                pair.pop_back();
+                if (v.completeTiles(pair) || v.shown.size() != v.items.size())
+                    return 133;
+                printf(
+                    "alt=%d no complete live set, individual windows=%zu; synthetic pair and single PASS\n",
+                    alt, v.shown.size());
+                v.hide();
+                continue;
+            }
             int count = 0;
             for (auto &g : v.groups)
                 if (g.count > 1) {
@@ -630,20 +579,7 @@ int main(int argc, char **argv) {
         if (!touching)
             return 64;
         auto scrub = [&](int dest) {
-            v.warm();
-            v.slideOverride = 0;
-            float dx = float(dest - v.shell.current) * option(L"General", L"Distance", 28, 10, 90) * .0068f;
-            contactQueue = {{4, .5f, .5f, 15, 100}, {4, .5f + dx, .5f, 15, 112}, {3, .4f, .5f, 7, 124}};
-            SendMessage(host, touchBatch, 0, 0);
-            v.frame();
-            if (!v.dragging || !v.switching || v.deskPick != dest)
-                return false;
-            contactQueue = {{3, .4f, .5f, 7, 156}, {1, .4f, .5f, 1, 170}, {0, 0, 0, 0, 181}};
-            SendMessage(host, touchBatch, 0, 0);
-            while (v.queued) {
-                v.frame();
-                Sleep(3);
-            }
+            v.requestDesktop(v.shell.ids[dest]);
             while (v.verifying) {
                 Sleep(85);
                 v.checkDesktop();

@@ -1,4 +1,5 @@
 #include "view.hpp"
+#include "menu.hpp"
 #include <windowsx.h>
 #include <shldisp.h>
 #include "taskbar.hpp"
@@ -28,6 +29,7 @@ HWND host{}, rawWindow{};
 NOTIFYICONDATA tray{sizeof tray};
 std::atomic<bool> opened = false, enabled = false, ready = false;
 std::atomic<int> altCount = 0, winCount = 0;
+std::atomic<bool> menuActive{};
 bool trial = false;
 int axes[5]{};
 bool demo = false, testing = false, touching = false;
@@ -87,7 +89,7 @@ LRESULT CALLBACK keyboard(int n, WPARAM a, LPARAM b) {
             tab = false;
             return 1;
         }
-        if (!up && (win || alt || (e.flags & LLKHF_ALTDOWN) || opened)) {
+        if (!up && (win || alt || (e.flags & LLKHF_ALTDOWN) || (opened && !menuActive))) {
             if (win && !tab) {
                 PostMessage(host, WIN, 0, 0);
                 winCount++;
@@ -114,7 +116,7 @@ LRESULT CALLBACK keyboard(int n, WPARAM a, LPARAM b) {
         PostMessage(host, STOP, 0, 0);
         return 1;
     }
-    if (opened && !up && !win && !held(VK_CONTROL)) {
+    if (!menuActive && opened && !up && !win && !held(VK_CONTROL)) {
         UINT msg = 0;
         int arg = 0;
         if (vk == VK_ESCAPE) {
@@ -306,6 +308,13 @@ void reload() {
     overview.queue();
 }
 void report(HRESULT result) {
+    if (FAILED(result) && !menuActive.exchange(true)) {
+        int status = showFluent(host, {}, overview.quickLight, {},
+                                L"Windows 未完成该操作。请检查窗口权限和系统版本。");
+        menuActive = false;
+        if (status >= 0)
+            return;
+    }
     if (FAILED(result))
         MessageBox(host, L"Windows 未完成该操作。请检查窗口权限和系统版本。", L"TaskViewX", MB_ICONWARNING);
 }
@@ -376,68 +385,7 @@ int supervise(LPWSTR args) {
     }
     return lease.restore() ? 0 : 3;
 }
-void context(int desk, int item) {
-    auto &s = overview.shell;
-    HMENU menu = CreatePopupMenu();
-    POINT pt;
-    GetCursorPos(&pt);
-    if (desk >= 0 && desk < int(s.spaces.size())) {
-        AppendMenu(menu, MF_STRING, 1, L"用搜索框文字重命名");
-        AppendMenu(menu, MF_STRING, 2, L"选择桌面壁纸…");
-        if (s.spaces.size() > 1)
-            AppendMenu(menu, MF_STRING, 3, L"删除此桌面…");
-    } else if (item >= 0) {
-        AppendMenu(menu, MF_STRING, 4, L"固定到所有桌面 / 取消固定");
-        AppendMenu(menu, MF_STRING, 8, L"固定应用 / 取消固定（需应用 ID）");
-        AppendMenu(menu, MF_STRING, 5, L"关闭窗口");
-    } else {
-        AppendMenu(menu, MF_STRING, 6, L"TaskViewX  设置");
-        AppendMenu(menu, MF_STRING, 7, L"恢复 Windows 并退出");
-    }
-    SetForegroundWindow(host);
-    int id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, host, nullptr);
-    DestroyMenu(menu);
-    if (id == 1) {
-        if (overview.filter.empty())
-            MessageBox(host, L"先在概览中输入名称，再右键桌面。", L"TaskViewX", MB_OK);
-        else {
-            report(s.set(desk, overview.filter));
-            overview.filter.clear();
-            overview.layout(true);
-        }
-    } else if (id == 2) {
-        wchar_t path[MAX_PATH]{};
-        OPENFILENAME of{sizeof of};
-        of.hwndOwner = host;
-        of.lpstrFile = path;
-        of.nMaxFile = MAX_PATH;
-        of.lpstrFilter = L"图片\0*.jpg;*.png;*.bmp;*.jpeg\0";
-        of.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
-        if (GetOpenFileName(&of))
-            report(s.set(desk, path, true));
-    } else if (id == 3) {
-        auto d = s.spaces[desk], fallback = s.spaces[desk ? desk - 1 : 1];
-        if (MessageBox(host, L"删除桌面并把窗口移至相邻桌面？", L"TaskViewX", MB_YESNO | MB_DEFBUTTON2) ==
-            IDYES)
-            report(s.m->Remove(d.get(), fallback.get()));
-    } else if (id == 4)
-        report(s.move(overview.shown[item]->hwnd, -1));
-    else if (id == 8)
-        report(s.pinApp(overview.shown[item]->hwnd));
-    else if (id == 5) {
-        overview.dismissWindow(item);
-        return;
-    } else if (id == 6) {
-        overview.close(false);
-        settings();
-    } else if (id == 7)
-        PostMessage(host, STOP, 0, 0);
-    if (overview.visible) {
-        s.sync();
-        overview.miniatures();
-        overview.queue();
-    }
-}
+#include "menu_actions.hpp"
 void chord(WORD modifier) {
     INPUT in[4]{};
     int j = 0;
@@ -516,6 +464,10 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
     auto &v = overview;
     auto &s = v.shell;
     try {
+        if (menuActive && ((msg >= ALT && msg <= REFRESH && msg != STOP && msg != CONFIG) ||
+                           (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) ||
+                           (msg == WM_TIMER && (a == 42 || a == 44 || a == 50 || a == 81))))
+            return 0;
         switch (msg) {
         case WM_APP + 124:
             switch (a) {
@@ -552,7 +504,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             case 21:
                 return hiddenFrames;
             case 13:
-                return v.chainedSwipes;
+                return v.focusMisses;
             case 14:
                 return v.desktopTimeouts;
             case 15:
@@ -585,14 +537,14 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                         resetPadInteraction();
                     if (wantScreen && !registered) {
                         save(L"General", L"TouchScreen", 0);
-                        MessageBox(w, L"Windows 未能注册触摸屏输入。", L"TaskViewX", MB_ICONWARNING);
+                        report(E_FAIL);
                     }
                 }
                 if (!option(L"General", L"Pad", 0))
                     stopTouch();
                 else if (!touching && !beginTouch()) {
                     save(L"General", L"Pad", 0);
-                    MessageBox(w, L"未能确认系统手势已暂停，已撤销接管。", L"TaskViewX", MB_ICONWARNING);
+                    report(E_FAIL);
                 }
             }
             if (v.visible && !v.launching && !v.switching && !v.quickActive && !v.returning) {
@@ -715,19 +667,15 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         case WM_INPUT_DEVICE_CHANGE:
             resetPadInteraction();
             return 0;
-        case WM_APP + 80: {
-            com_ptr<IShellDispatch> desktop;
-            HRESULT hr = CoCreateInstance(CLSID_Shell, nullptr, CLSCTX_ALL, IID_PPV_ARGS(desktop.put()));
-            if (SUCCEEDED(hr))
-                hr = desktop->MinimizeAll();
-            report(hr);
-            return 0;
-        }
         case touchBatch: {
             std::deque<ContactFrame> framesIn;
             {
                 std::lock_guard lock(padLock);
                 framesIn.swap(contactQueue);
+            }
+            if (menuActive) {
+                gesture = {};
+                return 0;
             }
             if (!framesIn.empty()) {
                 ++batches;
@@ -754,6 +702,14 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                     resetPadInteraction();
                     continue;
                 }
+                if (n >= 4 && gesture.axis)
+                    resetPadInteraction();
+                if (n >= 4 || (gesture.lifting && n < 3) || (gesture.lifting && tick <= gesture.t + 160)) {
+                    gesture.feed(n, x, y, mask, tick, .28f, [](int, float, float, bool) {});
+                    continue;
+                }
+                if (gesture.lifting)
+                    gesture = {};
                 // A new set of contacts after a missing lift must not inherit a hidden drag.
                 if (gesture.fingers >= 3 && n >= 3 && tick > gesture.t + 240 &&
                     (mask != gesture.ids || n != gesture.contacts || (v.dragging && !IsWindowVisible(w))))
@@ -786,17 +742,11 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                                      !v.dragging) {
                                      v.hide();
                                  }
-                                 if (!end && axis <= 2)
-                                     v.takeoverGesture(axis);
-                                 if (axis == 2) {
-                                     if (end && d < -.19f) {
-                                         if (v.visible)
-                                             v.hide();
-                                         PostMessage(host, WM_APP + 80, 0, 0);
-                                     }
-                                 } else if (axis == 1) {
+                                 if (!end && v.switching && !v.dragging)
+                                     v.hide();
+                                 if (axis == 1)
                                      v.verticalInput(d, speed, end, once, vertical);
-                                 } else
+                                 else
                                      v.touch(axis, d, speed, end);
                                  opened = v.visible && !v.launching && !v.returning;
                              });
@@ -816,13 +766,13 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             pressed = tabDown = -1;
             return 0;
         case WM_MOUSEHWHEEL:
-        case WM_MOUSEWHEEL:
-            if (v.quickActive) {
-                int direction = GET_WHEEL_DELTA_WPARAM(a) > 0 ? 1 : -1;
-                v.quickMove(msg == WM_MOUSEHWHEEL ? direction : -direction);
-                return 0;
-            }
-            break;
+        case WM_MOUSEWHEEL: {
+            POINT pt{GET_X_LPARAM(b), GET_Y_LPARAM(b)};
+            ScreenToClient(w, &pt);
+            v.wheel(float(GET_WHEEL_DELTA_WPARAM(a)) / WHEEL_DELTA * (msg == WM_MOUSEHWHEEL ? 1 : -1),
+                    float(pt.x), float(pt.y));
+            return 0;
+        }
         case WM_LBUTTONDOWN:
         case WM_LBUTTONUP:
         case WM_RBUTTONUP:
@@ -834,7 +784,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             int item = -1, desk = -1;
             float x = float(GET_X_LPARAM(b)), y = float(GET_Y_LPARAM(b));
             for (int i = 0; i < int(v.shown.size()); i++)
-                if (i != v.moving && v.shown[i]->hit.has(x, y))
+                if (i != v.moving && (v.shown[i]->hit.has(x, y) || v.shown[i]->closeHit.has(x, y)))
                     item = i;
             if (v.quickActive) {
                 if (item < 0)
@@ -876,10 +826,18 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 return 0;
             }
             if (msg == WM_RBUTTONUP) {
+                if (desk < 0)
+                    for (auto &group : v.groups)
+                        if (group.count > 1 && group.header.has(x, y + v.scroll.p)) {
+                            context(-1, group.first, group.count);
+                            return 0;
+                        }
                 context(desk, item);
                 return 0;
             }
             if (msg == WM_LBUTTONDOWN) {
+                v.scroll.target = v.scroll.p;
+                v.scroll.v = 0;
                 v.downX = x;
                 v.downY = y;
                 pressed = desk >= 0 ? -1 : item;
@@ -889,7 +847,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             }
             if (pressed < 0 && tabDown < 0 && GetCapture() == w && v.progress.p > .94f) {
                 for (auto &group : v.groups)
-                    if (group.count > 1 && group.header.has(x, y) && group.header.has(v.downX, v.downY)) {
+                    if (group.count > 1 && group.header.has(x, y + v.scroll.p) &&
+                        group.header.has(v.downX, v.downY + v.scroll.p)) {
                         ReleaseCapture();
                         v.selectTiles(group);
                         opened = v.visible && !v.closing;
@@ -910,6 +869,12 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 return 0;
             }
             if (desk >= 0 && desk < n) {
+                if (tabDown == desk && desk < int(v.tabClose.size()) && desk < int(v.tabIds.size()) &&
+                    v.tabClose[desk].has(x, y) && v.tabClose[desk].has(v.downX, v.downY)) {
+                    pressed = tabDown = -1;
+                    removeDesktop(v.tabIds[desk]);
+                    return 0;
+                }
                 if (pressed >= 0 && pressed < int(v.shown.size())) {
                     if (sourceWindow && desk != s.current)
                         report(s.move(sourceWindow, desk));

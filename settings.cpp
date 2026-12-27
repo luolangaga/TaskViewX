@@ -317,8 +317,8 @@ struct Settings : ApplicationT<Settings, Markup::IXamlMetadataProvider> {
  button(controls,t(L"Windows 触摸设置",L"Windows touch settings"),[]{
  ShellExecute(nullptr,L"open",L"ms-settings:devices-touch",nullptr,nullptr,SW_SHOW);
  });
- row(root,t(L"系统三指和四指手势",L"System gestures"),controls);
- auto info=text(t(L"直接跟手需要先在 Windows 触摸设置里关闭三指和四指手势，以免两边同时响应。关闭这里的开关后，可在系统设置里恢复。",L"Turn off Windows three- and four-finger touch gestures before enabling direct touch. Restore them in Windows Settings when done."),13);
+ row(root,t(L"系统三指手势",L"System gestures"),controls);
+ auto info=text(t(L"直接跟手需要先在 Windows 触摸设置里关闭三指手势，以免两边同时响应。关闭这里的开关后，可在系统设置里恢复。",L"Turn off Windows three-finger touch gestures before enabling direct touch. Restore them in Windows Settings when done."),13);
  info.TextWrapping(TextWrapping::Wrap);info.Opacity(.76);root.Children().Append(info);
  ToggleSwitch sw;sw.IsOn(option(L"General",L"TouchScreen",0)!=0);
  sw.Toggled([](auto const& sender,auto const&){save(L"General",L"TouchScreen",sender.template as<ToggleSwitch>().IsOn());notify();});
@@ -337,32 +337,13 @@ struct Settings : ApplicationT<Settings, Markup::IXamlMetadataProvider> {
             });
             row(root, t(L"三指上下滑动", L"Three-finger vertical swipe"), follow);
 
-            ComboBox four;
-            four.Width(225);
-            four.Items().Append(box_value(hstring(t(L"底部小预览（默认）", L"Desktop strip (default)"))));
-            four.Items().Append(box_value(hstring(t(L"整屏跟手滑动", L"Full-screen slide"))));
-            four.SelectedIndex(option(L"General", L"FullSlide", 0));
-            four.SelectionChanged([](auto &&sender, auto &&) {
-                save(L"General", L"FullSlide", sender.template as<ComboBox>().SelectedIndex() == 1);
-                notify();
-            });
-            row(root, t(L"四指左右滑动", L"Four-finger horizontal swipe"), four);
-            auto helper =
-                text(t(L"小预览列出所有桌面。整屏模式下，桌面和窗口随手指一起移动，松手确认，滑回取消。",
-                       L"The strip lists all desktops. In full screen, slide back to cancel or release to "
-                       L"switch."),
-                     13);
-            helper.Opacity(.76);
-            helper.Margin({4, 4, 0, 10});
-            root.Children().Append(helper);
             slider(root, t(L"展开所需滑动距离", L"Swipe distance"), L"Distance", 28, 10, 90, true);
             group(t(L"手势操作", L"Gesture guide"));
             row(root, t(L"三指上下", L"Three fingers vertically"),
                 text(t(L"上滑概览，下滑显示桌面，再上滑恢复窗口",
                        L"Up for overview, down for desktop, up again to restore")));
             row(root, t(L"三指左右", L"Three fingers sideways"), text(t(L"选择窗口", L"Select window")));
-            row(root, t(L"四指左右", L"Four fingers sideways"), text(t(L"切换虚拟桌面", L"Switch desktops")));
-            row(root, t(L"四指下滑", L"Four fingers down"), text(t(L"显示桌面", L"Show desktop")));
+            row(root,t(L"四指手势",L"Four fingers"),text(t(L"由 Windows 管理",L"Managed by Windows")));
             auto note = text(t(L"跟手模式下停住手指，画面也会停住。反向滑动即可撤回。",
                                L"Pause to hold your position. Reverse direction to cancel."),
                              13);
@@ -390,7 +371,7 @@ struct Settings : ApplicationT<Settings, Markup::IXamlMetadataProvider> {
                     save(s, L"CaptionBottom", !(j % 2));
                     save(s, L"CaptionStyle", j == 2 ? 3 : j % 2);
                     save(s, L"DesktopStyle", j == 1 ? 1 : j == 2 ? 2 : 0);
-                    save(s, L"Material", j == 1 ? 2 : j == 2 ? 0 : j == 0 ? 7 : 1);
+                    save(s, L"Material", j == 1 ? 4 : j == 2 ? 0 : j == 0 ? 7 : 1);
                     save(s, L"Speed", j == 3 ? 42 : j == 0 ? 21 : 28);
                     save(s, L"Gap", j == 0 ? 30 : 20);
                     notify();
@@ -413,9 +394,9 @@ struct Settings : ApplicationT<Settings, Markup::IXamlMetadataProvider> {
                    {t(L"从屏幕外飞入", L"Fly in from edges"), t(L"从原位置缩放", L"Scale from windows")});
             choice(root, t(L"窗口分组", L"Window grouping"), L"SnapGroups", 1,
                    {t(L"独立窗口", L"Individual windows"), t(L"显示 Windows 贴靠组", L"Show Windows Snap groups")});
-            choice(root, t(L"背景", L"Background"), L"Material", 2,
+            choice(root, t(L"背景", L"Background"), L"Material", 4,
                    {t(L"纯透明", L"Clear"), t(L"半透明", L"Tint"), t(L"实时模糊", L"Live blur"), L"Acrylic",
-                    L"Mica", t(L"深色", L"Solid dark"), t(L"图片", L"Picture"),
+                    t(L"Mica 云母",L"Mica"), t(L"深色", L"Solid dark"), t(L"图片", L"Picture"),
                     t(L"桌面壁纸", L"Desktop wallpaper")});
             auto picture = line();
             button(picture, t(L"选择背景图片…", L"Choose picture…"), [this, s] {
@@ -432,7 +413,7 @@ struct Settings : ApplicationT<Settings, Markup::IXamlMetadataProvider> {
                     page();
                 }
             });
-            if (option(s, L"Material", 2, 0, 7) == 6)
+            if (option(s, L"Material", 4, 0, 7) == 6)
                 root.Children().Append(picture);
             slider(root, t(L"遮罩浓度", L"Tint opacity"), L"Opacity", 52, 0, 100);
 
@@ -462,13 +443,19 @@ struct Settings : ApplicationT<Settings, Markup::IXamlMetadataProvider> {
 
             auto reset = line();
             button(reset, t(L"重置此视图", L"Reset profile"), [this, s] {
-                if (MessageBox(nullptr,
-                               t(L"恢复此视图的默认设置？", L"Restore the defaults for this profile?"),
-                               L"TaskViewX", MB_YESNO | MB_DEFBUTTON2) == IDYES) {
+                ContentDialog dialog;
+                dialog.XamlRoot(chrome.XamlRoot());
+                dialog.RequestedTheme(chrome.RequestedTheme());
+                dialog.Title(box_value(hstring(t(L"恢复此视图的默认设置？",L"Restore defaults for this view?"))));
+                dialog.PrimaryButtonText(t(L"恢复默认",L"Restore"));
+                dialog.CloseButtonText(t(L"取消",L"Cancel"));
+                dialog.DefaultButton(ContentDialogButton::Close);
+                dialog.PrimaryButtonClick([this,s](auto const&,auto const&){
                     WritePrivateProfileString(s, nullptr, nullptr, ini.c_str());
                     notify();
                     page();
-                }
+                });
+                dialog.ShowAsync();
             });
             p.Children().Append(reset);
         }

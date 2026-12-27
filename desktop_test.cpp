@@ -20,10 +20,13 @@ int main(int argc, char **argv) {
         HWND win = CreateWindowEx(WS_EX_APPWINDOW, L"STATIC", L"TaskViewX.FocusFixture", WS_OVERLAPPEDWINDOW,
                                   100, 100, 400, 200, nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
         ShowWindow(win, SW_SHOWNOACTIVATE);
-        SetTimer(win, 1, 16000, nullptr);
+        // Foreground flashing can also post WM_TIMER with window timer ID 1.
+        auto timer = SetTimer(nullptr, 0, 16000, nullptr);
+        if (!timer)
+            return 5;
         MSG msg;
         while (IsWindow(win) && GetMessage(&msg, nullptr, 0, 0) > 0) {
-            if (msg.message == WM_TIMER && msg.wParam == 1)
+            if (msg.message == WM_TIMER && !msg.hwnd && msg.wParam == timer)
                 break;
             DispatchMessage(&msg);
         }

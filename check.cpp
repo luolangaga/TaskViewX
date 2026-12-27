@@ -48,6 +48,14 @@ int main(int argc, char **argv) {
             return 4;
     }
     printf("pause reverse release spring PASS\n");
+    Gesture native;
+    int received = 0;
+    auto observe = [&](int, float, float, bool) { ++received; };
+    for (int n : {4, 4, 4, 3, 3, 2, 1, 0})
+        native.feed(n, .2f * n, .5f, (1u << n) - 1, GetTickCount64(), .28f, observe);
+    if (received != 0)
+        return 35;
+    puts("four horizontal and release tail ignored PASS");
     Gesture four;
     int down = 0, up = 0;
     auto sense = [&](int axis, float delta, float, bool end) {
@@ -61,10 +69,10 @@ int main(int argc, char **argv) {
     four.feed(3, .5f, .6f, 7, 25, .28f, sense);
     four.feed(3, .5f, .6f, 7, 450, .28f, sense);
     four.feed(3, .5f, .4f, 7, 475, .28f, sense);
-    if (down != 1 || up != 1)
+    if (down != 0 || up != 1)
         return 8;
-    puts("four down and three after missing lift PASS");
-    for (int fingers : {3, 4}) {
+    puts("native four, ignore release tail, recover three PASS");
+    for (int fingers : {3}) {
         Gesture drag;
         float pos = 0;
         int releases = 0, wrong = 0;

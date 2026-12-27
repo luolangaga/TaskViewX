@@ -58,7 +58,7 @@ struct Style {
         grouped = option(s, L"SnapGroups", 1) != 0;
         cards = option(s, L"Cards", 1);
         origin = option(s, L"Origin", 1);
-        material = option(s, L"Material", 2, 0, 7);
+        material = option(s, L"Material", 4, 0, 7);
         layout = option(s, L"Layout", 0, 0, 4);
         sort = option(s, L"Order", 0, 0, 2);
         below = captionBottom(s);

@@ -46,7 +46,10 @@ int main(int argc, char **argv) {
                             for (auto q : v.shown) {
                                 auto label = q->labelBox;
                                 if (!s.titles) {
-                                    if (label.w || q->closeHit.w)
+                                    if (label.w || (!s.closeButton && q->closeHit.w) ||
+                                        (q->closeHit.w &&
+                                         (q->closeHit.y > q->content.y + 4 * v.k ||
+                                          q->closeHit.x < q->content.x + q->content.w * .45f)))
                                         return 83;
                                     continue;
                                 }
@@ -419,7 +422,15 @@ int main(int argc, char **argv) {
     printf("both endpoints clamped. live=%d windows=%d\n", v.quickDrawn, n);
     if (inspect == "quick") {
         fflush(stdout);
-        Sleep(9000);
+        auto end = GetTickCount64() + 4500;
+        while (GetTickCount64() < end) {
+            MSG m{};
+            while (PeekMessage(&m, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&m);
+                DispatchMessage(&m);
+            }
+            Sleep(4);
+        }
     }
     v.finishQuick(false);
     if (v.visible || IsWindowVisible(v.focus.window))
@@ -428,29 +439,6 @@ int main(int argc, char **argv) {
         return 0;
     for (bool alt : {false, true}) {
         v.warm();
-        if (inspect == "desk" || inspect == "full") {
-            v.slideOverride = inspect == "full" ? 1 : 0;
-            if (v.shell.spaces.size() < 2)
-                return 22;
-            v.touch(4, inspect == "full" ? .5f : (v.shell.current == 0 ? -1.f : 1.f), 0, false);
-            settle();
-            printf("full=%d offset=%f tabs=%zu", v.fullSlide, v.slide.p, v.tabs.size());
-            for (auto id : v.shell.ids) {
-                int count = 0;
-                for (auto &m : v.mini)
-                    if (m.id == id && m.onScreen)
-                        count++;
-                printf(" visible=%d", count);
-            }
-            puts("");
-            fflush(stdout);
-            Sleep(10500);
-            v.touch(4, 0, 0, false);
-            v.touch(4, 0, 0, true);
-            while (v.queued)
-                v.frame();
-            return 0;
-        }
         v.open(alt, true);
         if (inspect == "fly")
             v.style.origin = false;
@@ -529,55 +517,6 @@ int main(int argc, char **argv) {
         if (v.visible || (v.style.speed > 0 && closeFrames < 3))
             return 59;
         printf("exit frames=%d hidden=%d\n", closeFrames, !v.visible);
-    }
-    if (v.shell.spaces.size() > 1) {
-        int original = v.shell.current;
-        v.warm();
-        float sign = original > 0 ? -1.f : 1.f;
-        v.slideOverride = 0;
-        for (auto [f, step] :
-             std::vector<std::pair<float, int>>{{0.f, 0}, {.52f, 0}, {.65f, 1}, {.48f, 1}, {.38f, 0}}) {
-            v.touch(4, -sign * f, 0, false);
-            if (!settle())
-                return 30;
-            int dest = v.shell.current + step * int(sign);
-            printf("desk raw=%.2f chosen=%d x=%.1f\n", f, v.deskPick, v.ring.x);
-            if (v.deskPick != dest || std::abs(v.ring.x - v.tabs[dest].x) > 1)
-                return 16;
-        }
-        v.touch(4, -.38f * sign, -sign * 4, true);
-        while (v.queued)
-            v.frame();
-        v.shell.sync();
-        if (v.shell.current != original || v.visible)
-            return 17;
-        puts("four-finger scrub and cancel PASS");
-        v.warm();
-        v.slideOverride = 1;
-        v.touch(4, .5f * sign, 0, false);
-        v.frame();
-        if (!v.fullSlide || v.queued || fabs(v.slide.p - .5f * sign) > .0001f)
-            return 18;
-        UINT a = 0, b = 0;
-        v.gpu.swap->GetLastPresentCount(&a);
-        Sleep(250);
-        v.gpu.swap->GetLastPresentCount(&b);
-        if (a != b)
-            return 19;
-        if (v.projected(.33f * sign, 0) != 0 || v.projected(.33f * sign, 3 * sign) != sign ||
-            v.projected(.01f * sign, 4 * sign) != 0)
-            return 20;
-        v.touch(4, .26f * sign, -sign, false);
-        v.frame();
-        if (fabs(v.slide.p - .26f * sign) > .0001f)
-            return 21;
-        v.touch(4, 0, 0, true);
-        while (v.queued)
-            v.frame();
-        v.shell.sync();
-        if (v.visible || v.shell.current != original)
-            return 22;
-        puts("full slide half hold 250ms, velocity, reverse and cancel PASS");
     }
     v.gpu = {};
     DestroyWindow(v.w);

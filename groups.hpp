@@ -182,10 +182,12 @@ void drawGroups(float p, UINT color) {
         if (group.count < 2)
             continue;
         auto b = group.bounds;
+        b.y -= scroll.p;
         bool hot = selected >= group.first && selected < group.first + group.count;
         b.y += 12 * k * (1 - opacity);
-        gpu.box(b, 14 * k, 0x202020, .84f * opacity);
-        gpu.box(b, 14 * k, hot ? color : 0xffffff, (hot ? .72f : .25f) * opacity, k);
+        gpu.box(b, 14 * k, surface(), .68f * opacity);
+        if (style.cards && style.layout != 4)
+            gpu.box(b, 14 * k, hot ? color : 0xffffff, (hot ? .72f : .25f) * opacity, k);
         float size = std::min(20 * k, group.header.h * .62f);
         float x = b.x + 12 * k, y = b.y + (group.header.h - size) * .5f;
         for (auto &a : group.tiles) {
@@ -196,7 +198,8 @@ void drawGroups(float p, UINT color) {
         }
         if (group.header.h >= 20 * k && b.w > 85 * k)
             gpu.label(snapTitle + std::to_wstring(group.count),
-                      {x + size + 8 * k, b.y, b.w - size - 28 * k, group.header.h}, opacity, false);
+                      {x + size + 8 * k, b.y, b.w - size - 28 * k, group.header.h}, opacity, false,
+                      inkColor());
     }
 }
 wstring snapTitle;

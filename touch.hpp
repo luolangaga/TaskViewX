@@ -92,16 +92,24 @@ struct Gesture {
     unsigned ids = 0;
     ULONGLONG t = 0;
     void feed(int n, float px, float py, unsigned mask, ULONGLONG now, float distance, auto emit) {
-        if (lifting && n >= 3 && now - t > 160)
+        if (n >= 4) {
+            // Windows owns this sequence, including the three-contact tail.
             *this = {};
-        if (lifting) {
-            if (n < 2)
-                *this = {};
+            lifting = true;
+            t = now;
             return;
+        }
+        if (lifting) {
+            if (n < 2 || now - t > 160)
+                *this = {};
+            else {
+                t = now;
+                return;
+            }
         }
         // Lock a horizontal gesture to the initial finger count. A changed centroid
         // is not motion: anchor the next delta at the last reported displacement.
-        if ((axis == 3 || axis == 4) && n >= fingers - 1 && n <= 4) {
+        if (axis == 3 && n >= fingers - 1) {
             if (n != contacts || ids != mask) {
                 x = px + last * distance;
                 y = py;
@@ -112,13 +120,6 @@ struct Gesture {
                 return;
             }
         } else if (n != fingers || ids != mask) {
-            if ((axis == 4 || axis == 2) && n < 4) {
-                emit(axis, last, now - t > 65 ? 0.f : velocity, true);
-                *this = {};
-                lifting = n >= 2;
-                t = now;
-                return;
-            }
             if (axis)
                 emit(axis, last, now - t > 65 ? 0.f : velocity, true);
             *this = {};
@@ -129,15 +130,13 @@ struct Gesture {
             t = now;
             return;
         }
-        if (fingers != 3 && fingers != 4)
+        if (fingers != 3)
             return;
         float dx = x - px, dy = y - py;
         if (!axis) {
             if (std::max(fabs(dx), fabs(dy)) < .008f)
                 return;
             axis = fabs(dx) > fabs(dy) ? n : 1;
-            if (n == 4 && axis == 1)
-                axis = 2;
         }
         float d = (axis <= 2 ? dy : dx) / distance;
         if (now > t) {
@@ -252,7 +251,9 @@ struct Lease {
     bool acquire() {
         if (!c || !restore())
             return false;
-        for (int i = 0; i < 2; i++) {
+        // The legacy fourth-finger journal is read only for recovery.
+        {
+            constexpr int i = 0;
             DWORD old = 0;
             auto r = read(path, i, old);
             if (r == ERROR_FILE_NOT_FOUND)

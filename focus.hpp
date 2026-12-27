@@ -2,6 +2,7 @@
 // A separate owned, hit-transparent visual keeps the moving outline in front of it.
 float overviewEase(void *, float, bool) noexcept;
 bool overviewLabels(void *) noexcept;
+bool xamlClose(void *, float, float, float) noexcept;
 bool xamlCaption(void *, LPCWSTR, float, float, float, UINT, float) noexcept;
 HRESULT openMotion(HWND, void **) noexcept;
 void endMotion(void *) noexcept;

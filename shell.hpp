@@ -185,7 +185,13 @@ struct DesktopShell {
         WindowsDeleteString(h);
         return hr;
     }
-    HRESULT pinApp(HWND w) {
+    HRESULT pinned(HWND w, BOOL *state) {
+        com_ptr<IUnknown> v;
+        if (!views || !pins || FAILED(views->View(w, v.put())) || !v)
+            return E_FAIL;
+        return pins->Check(v.get(), state);
+    }
+    HRESULT pinApp(HWND w, BOOL *query = nullptr) {
         if (!pins)
             return E_NOINTERFACE;
         com_ptr<IPropertyStore> store;
@@ -196,7 +202,9 @@ struct DesktopShell {
         if (SUCCEEDED(hr) && value.vt == VT_LPWSTR && value.pwszVal && *value.pwszVal) {
             BOOL pinned = FALSE;
             hr = pins->App(value.pwszVal, &pinned);
-            if (SUCCEEDED(hr))
+            if (query)
+                *query = pinned;
+            else if (SUCCEEDED(hr))
                 hr = pinned ? pins->DelApp(value.pwszVal) : pins->AddApp(value.pwszVal);
         } else
             hr = E_NOTIMPL;

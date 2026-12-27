@@ -16,6 +16,9 @@
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 
 #include <winrt/Microsoft.UI.Xaml.Media.Animation.h>
+#include <winrt/Microsoft.UI.Xaml.Markup.h>
+#include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
+#include <winrt/Windows.UI.Xaml.Interop.h>
 #include <cmath>
 #include <chrono>
 #include <memory>
@@ -26,6 +29,14 @@ using namespace winrt::Microsoft::UI;
 using namespace winrt::Microsoft::UI::Composition;
 using namespace winrt::Microsoft::UI::Content;
 using namespace winrt::Windows::Foundation::Numerics;
+struct IslandApplication : Xaml::ApplicationT<IslandApplication, Xaml::Markup::IXamlMetadataProvider> {
+    Xaml::XamlTypeInfo::XamlControlsXamlMetaDataProvider provider;
+    Xaml::Markup::IXamlType GetXamlType(Windows::UI::Xaml::Interop::TypeName const &name) {
+        return provider.GetXamlType(name);
+    }
+    Xaml::Markup::IXamlType GetXamlType(hstring const &name) { return provider.GetXamlType(name); }
+    com_array<Xaml::Markup::XmlnsDefinition> GetXmlnsDefinitions() { return provider.GetXmlnsDefinitions(); }
+};
 struct MotionHost {
     Dispatching::DispatcherQueueController controller{nullptr};
     Compositor compositor{nullptr};
@@ -38,7 +49,30 @@ struct MotionHost {
     Xaml::Media::TranslateTransform shift{nullptr};
     Xaml::Media::Animation::Storyboard glide{nullptr};
     std::vector<Xaml::Controls::TextBlock> captions;
-    size_t used = 0;
+    size_t used = 0, closeUsed = 0;
+    std::vector<Xaml::Controls::Border> closeButtons;
+    void closeButton(float x, float y, float alpha) {
+        using namespace Xaml::Controls;
+        if (closeUsed == closeButtons.size()) {
+            Border button;
+            button.Width(27);
+            button.Height(27);
+            button.CornerRadius({6, 6, 6, 6});
+            button.Background(Xaml::Media::SolidColorBrush(Windows::UI::Color{220, 32, 32, 32}));
+            FontIcon icon;
+            icon.Glyph(L"\uE711");
+            icon.FontSize(12);
+            icon.Foreground(Xaml::Media::SolidColorBrush(Windows::UI::Color{255, 255, 255, 255}));
+            button.Child(icon);
+            button.IsHitTestVisible(false);
+            panel.Children().Append(button);
+            closeButtons.push_back(button);
+        }
+        auto button = closeButtons[closeUsed++];
+        Canvas::SetLeft(button, x);
+        Canvas::SetTop(button, y);
+        button.Opacity(alpha);
+    }
     Xaml::Media::Animation::CubicEase enter{nullptr};
     Xaml::Media::Animation::SineEase leave{nullptr};
     Xaml::Media::SolidColorBrush labelInk{nullptr};
@@ -73,6 +107,9 @@ struct MotionHost {
         for (size_t i = used; i < captions.size(); i++)
             captions[i].Opacity(0);
         used = 0;
+        for (size_t i = closeUsed; i < closeButtons.size(); ++i)
+            closeButtons[i].Opacity(0);
+        closeUsed = 0;
     }
     float3 goal{};
     bool fresh = true;
@@ -80,6 +117,7 @@ struct MotionHost {
     void open(HWND h) {
         if (!Dispatching::DispatcherQueue::GetForCurrentThread())
             controller = Dispatching::DispatcherQueueController::CreateOnCurrentThread();
+        static auto app = make<IslandApplication>();
         manager = Xaml::Hosting::WindowsXamlManager::InitializeForCurrentThread();
         source = Xaml::Hosting::DesktopWindowXamlSource();
         source.Initialize(GetWindowIdFromWindow(h));
@@ -182,6 +220,16 @@ HRESULT openMotion(HWND h, void **out) noexcept {
         return winrt::to_hresult();
     }
 }
+bool xamlClose(void *p, float x, float y, float alpha) noexcept {
+    if (!p)
+        return false;
+    try {
+        static_cast<MotionHost *>(p)->closeButton(x, y, alpha);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
 bool xamlCaption(void *handle, LPCWSTR text, float x, float y, float w, UINT ink, float opacity) noexcept {
     if (!handle)
         return false;
@@ -226,4 +274,169 @@ bool overviewLabels(void *handle) noexcept {
     } catch (...) {
     }
     return false;
+}
+
+#include "menu.hpp"
+#include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
+#include <winrt/Microsoft.UI.Xaml.Input.h>
+#include <winrt/Windows.System.h>
+namespace {
+struct PopupResult {
+    int id = 0;
+    bool closed = false;
+};
+struct PopupHost {
+    HWND hwnd{};
+    Xaml::Hosting::DesktopWindowXamlSource source{nullptr};
+    ~PopupHost() {
+        try {
+            if (source)
+                source.Close();
+        } catch (...) {
+        }
+        if (hwnd)
+            DestroyWindow(hwnd);
+    }
+};
+} // namespace
+int showFluent(HWND owner, POINT pt, bool light, const std::vector<MenuChoice> &choices, LPCWSTR prompt,
+               bool confirm, std::wstring *input) noexcept {
+    try {
+        using namespace Xaml::Controls;
+        if (!Dispatching::DispatcherQueue::GetForCurrentThread())
+            return -1;
+        RECT r{};
+        bool standalone = !IsWindowVisible(owner);
+        if (standalone) {
+            MONITORINFO mon{sizeof mon};
+            if (!GetMonitorInfo(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mon))
+                return -1;
+            r = mon.rcWork;
+        } else if (!GetWindowRect(owner, &r))
+            return -1;
+        PopupHost host;
+        host.hwnd =
+            CreateWindowEx(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, L"STATIC",
+                           L"TaskViewX.Flyout", WS_POPUP, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                           standalone ? nullptr : owner, nullptr, GetModuleHandle(nullptr), nullptr);
+        if (!host.hwnd)
+            return -1;
+        host.source = Xaml::Hosting::DesktopWindowXamlSource();
+        host.source.Initialize(GetWindowIdFromWindow(host.hwnd));
+        auto bridge = host.source.SiteBridge();
+        bridge.MoveAndResize({0, 0, r.right - r.left, r.bottom - r.top});
+        Grid root;
+        try {
+            auto resources = Xaml::Application::Current().Resources().MergedDictionaries();
+            if (!resources.Size())
+                resources.Append(XamlControlsResources());
+        } catch (...) {
+        }
+        root.RequestedTheme(light ? Xaml::ElementTheme::Light : Xaml::ElementTheme::Dark);
+        root.Background(Xaml::Media::SolidColorBrush(Windows::UI::Color{1, 0, 0, 0}));
+        host.source.Content(root);
+        bridge.Show();
+        ShowWindow(host.hwnd, SW_SHOW);
+        SetForegroundWindow(host.hwnd);
+        SetFocus(GetWindowFromWindowId(bridge.WindowId()));
+        auto loaded = GetTickCount64() + 500;
+        while (!root.IsLoaded() && GetTickCount64() < loaded) {
+            MSG event{};
+            if (PeekMessage(&event, nullptr, 0, 0, PM_REMOVE)) {
+                if (event.message == WM_QUIT) {
+                    PostQuitMessage(int(event.wParam));
+                    return 0;
+                }
+                TranslateMessage(&event);
+                DispatchMessage(&event);
+            } else
+                Sleep(1);
+        }
+        if (!root.IsLoaded())
+            return -1;
+        root.UpdateLayout();
+        auto result = std::make_shared<PopupResult>();
+        MenuFlyout menu{nullptr};
+        ContentDialog dialog{nullptr};
+        TextBox edit{nullptr};
+        if (prompt) {
+            dialog = ContentDialog();
+            dialog.XamlRoot(root.XamlRoot());
+            dialog.RequestedTheme(root.RequestedTheme());
+            dialog.Title(box_value(hstring(prompt)));
+            if (input) {
+                edit = TextBox();
+                edit.Text(*input);
+                edit.SelectAll();
+                dialog.Content(edit);
+            }
+            if (confirm)
+                dialog.PrimaryButtonText(input ? L"保存" : L"删除");
+            dialog.CloseButtonText(confirm ? L"取消" : L"确定");
+            dialog.DefaultButton(ContentDialogButton::Close);
+            dialog.Closed([result](auto const &, ContentDialogClosedEventArgs const &args) {
+                result->id = args.Result() == ContentDialogResult::Primary;
+                result->closed = true;
+            });
+            dialog.ShowAsync();
+        } else {
+            menu = MenuFlyout();
+            auto append = [result](auto list, MenuChoice const &choice) {
+                MenuFlyoutItem item;
+                item.Text(choice.title);
+                item.IsEnabled(choice.enabled);
+                if (choice.id == 5)
+                    item.KeyboardAcceleratorTextOverride(L"Delete");
+                if (choice.checked) {
+                    SymbolIcon icon(Symbol::Accept);
+                    item.Icon(icon);
+                }
+                item.Click([result, id = choice.id](auto const &, auto const &) { result->id = id; });
+                list.Append(item);
+            };
+            for (auto &c : choices) {
+                if (c.children.empty())
+                    append(menu.Items(), c);
+                else {
+                    MenuFlyoutSubItem child;
+                    child.Text(c.title);
+                    for (auto &row : c.children)
+                        append(child.Items(), row);
+                    menu.Items().Append(child);
+                }
+            }
+            menu.Closed([result](auto const &, auto const &) { result->closed = true; });
+            float scale = GetDpiForWindow(host.hwnd) / 96.f;
+            menu.ShouldConstrainToRootBounds(true);
+            menu.ShowAt(root, Windows::Foundation::Point{(pt.x - r.left) / scale, (pt.y - r.top) / scale});
+        }
+        MSG m{};
+        while (!result->closed && (standalone || IsWindowVisible(owner)) && IsWindow(host.hwnd)) {
+            int ok = GetMessage(&m, nullptr, 0, 0);
+            if (ok <= 0) {
+                if (!ok)
+                    PostQuitMessage(int(m.wParam));
+                break;
+            }
+            if (m.message == WM_KEYDOWN && m.wParam == VK_ESCAPE)
+                break;
+            if (menu && m.message == WM_KEYDOWN && m.wParam == VK_DELETE) {
+                for (auto &c : choices)
+                    if (c.id == 5)
+                        result->id = 5;
+                break;
+            }
+            TranslateMessage(&m);
+            DispatchMessage(&m);
+        }
+        if (menu)
+            menu.Hide();
+        if (dialog)
+            dialog.Hide();
+        if (edit && result->id)
+            *input = edit.Text().c_str();
+        return result->id;
+    } catch (...) {
+        return -1;
+    }
 }

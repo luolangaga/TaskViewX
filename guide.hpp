@@ -44,8 +44,8 @@ void updateTakeover() {
                                  : t(L"尚未启用接管，快捷键仍由 Windows 处理",
                                      L"Not enabled. Windows still handles shortcuts."));
     statusCard.Message(
-        active ? (state & 2 ? t(L"Win + Tab、Alt + Tab 和触控板手势均已接管。",
-                                L"Win + Tab, Alt + Tab and touchpad gestures are enabled.")
+        active ? (state & 2 ? t(L"Win + Tab、Alt + Tab 和三指手势均已接管。",
+                                L"Win + Tab, Alt + Tab and three-finger gestures are enabled.")
                             : t(L"按 Win + Tab 或 Alt + Tab 即可使用 TaskViewX。触控板手势需要单独开启。",
                                 L"Press Win + Tab or Alt + Tab to use TaskViewX. Gestures are separate."))
                : t(L"必须开启接管，Win + Tab 和 Alt + Tab 才会打开 TaskViewX。只打开设置或预览不会生效。",
@@ -64,27 +64,19 @@ void touchOption(bool first) {
         group(pad.touchpadPresent ? t(L"精确式触摸板", L"Precision touchpad")
                                   : t(L"未检测到触控板", L"No touchpad detected"));
     ToggleSwitch touch;
-    touch.IsEnabled(pad.touchpadPresent && pad.touchpadActive && pad.maxSupportedContacts >= 4);
+    touch.IsEnabled(pad.touchpadPresent && pad.touchpadActive && pad.maxSupportedContacts >= 3);
     touch.IsOn(option(L"General", L"Pad", 0));
     touch.Toggled([this](auto &&sender, auto &&) {
         auto c = sender.template as<ToggleSwitch>();
         bool on = c.IsOn();
-        if (on &&
-            MessageBox(nullptr,
-                       t(L"启用后，三指和四指滑动由 TaskViewX 接管。退出时会恢复 Windows 手势。现在启用吗？",
-                         L"Let TaskViewX handle three- and four-finger swipes? Windows gestures will be "
-                         L"restored on exit."),
-                       L"TaskViewX", MB_YESNO | MB_DEFBUTTON2) != IDYES) {
-            c.IsOn(false);
-            return;
-        }
         save(L"General", L"Pad", on);
         if (on)
             run(L"--enable");
         else
             notify();
     });
-    row(root, t(L"触控板手势接管", L"Touchpad gesture takeover"), touch);
+    row(root, t(L"接管三指手势（四指保留 Windows 操作）", L"Three-finger gestures (Windows handles four)"),
+        touch);
 }
 void guideHeader() {
     LPCWSTR titles[] = {t(L"第一步 · 启用 TaskViewX 接管", L"Enable TaskViewX takeover"),
@@ -132,9 +124,8 @@ void guideHeader() {
         t(L"按住 Alt，轻按 Tab 选择窗口，松开 Alt 确认。这一页可以与任务概览完全不同。",
           L"Hold Alt and tap Tab to choose a window. Release Alt to switch. These settings are independent "
           L"of the overview."),
-        t(L"启用后，三指上滑看概览，四指横滑换桌面。可以停住再反向滑动。没有触控板也可以继续。",
-          L"Once enabled, swipe up with three fingers for the overview and sideways with four to switch "
-          L"desktops. You can continue without a touchpad."),
+        t(L"启用后三指上滑看概览，四指手势继续由 Windows 管理。",
+          L"Swipe up with three fingers. Windows handles four-finger gestures."),
         t(L"三指左右滑动选窗口，松手切换。到边缘后继续滑动并停住才会自动滚动。往回滑一点即可停止。",
           L"Swipe sideways with three fingers to choose a window. Push past the edge and hold to scroll. "
           L"Move back slightly to stop."),

@@ -8,7 +8,7 @@ public static class TVXDiag {
 '@
 function Read-TaskViewXState{
 $window=[TVXDiag]::FindWindow('TaskViewX.Controller.1','TaskViewX')
-$names="State","Packets","Reports","Batches","Repairs","Resets","MaxQueueMs","GestureFlags","Registered","AxisEvents","ScreenReports","ScreenMulti","ShellRouted","ScreenActive","ChainedSwipes","DesktopTimeouts","LiveRealigns","ShellHidden","ReportAgeMs","MultiAgeMs","AxisAgeMs","BatchesOver250Ms","HiddenStarts"
+$names="State","Packets","Reports","Batches","Repairs","Resets","MaxQueueMs","GestureFlags","Registered","AxisEvents","ScreenReports","ScreenMulti","ShellRouted","ScreenActive","FocusTimeouts","DesktopTimeouts","LiveRealigns","ShellHidden","ReportAgeMs","MultiAgeMs","AxisAgeMs","BatchesOver250Ms","HiddenStarts"
 $data=[ordered]@{}
 foreach($i in -1..21){
 $value=[UIntPtr]::Zero
