@@ -8,6 +8,8 @@
 #include <winrt/Windows.UI.ViewManagement.h>
 using Clock = std::chrono::steady_clock;
 struct Item {
+    DWORD ownerPid{}, ownerThread{};
+    Box exitAnchor{};
     com_ptr<ID2D1Bitmap> icon;
     HWND hwnd{};
     GUID desktop{};
@@ -102,6 +104,7 @@ struct Overview {
     Spring progress, slide, reflow;
     int previousMaterial = -1;
     bool prepared = false;
+    ULONGLONG quickReuseUntil = 0;
     bool visible = false, alt = false, dragging = false, queued = false;
     HWND activate{};
     Clock::time_point last;
@@ -190,13 +193,14 @@ struct Overview {
     bool remoteOnly = false;
     void enumerate(bool remote = false) {
         remoteOnly = remote;
+        auto previous = std::move(items);
         items.clear();
         shown.clear();
         EnumWindows(
             [](HWND h, LPARAM l) -> BOOL {
                 auto &v = *(Overview *)l;
                 DWORD pid = 0;
-                GetWindowThreadProcessId(h, &pid);
+                DWORD thread = GetWindowThreadProcessId(h, &pid);
                 if (pid == GetCurrentProcessId() || !IsWindowVisible(h) || h == GetShellWindow() ||
                     !GetWindowTextLength(h))
                     return TRUE;
@@ -221,6 +225,8 @@ struct Overview {
                     return TRUE;
                 auto q = std::make_unique<Item>();
                 q->hwnd = h;
+                q->ownerPid = pid;
+                q->ownerThread = thread;
                 wchar_t buf[1024]{};
                 GetWindowText(h, buf, 1024);
                 q->name = buf;
@@ -234,7 +240,6 @@ struct Overview {
                     DWORD z = 1024;
                     if (QueryFullProcessImageName(ph, 0, buf, &z)) {
                         q->app = buf;
-                        q->app.erase(0, q->app.rfind(L'\\') + 1);
                     }
                     CloseHandle(ph);
                 }
@@ -246,11 +251,20 @@ struct Overview {
                 q->from = {float(r.left - m.left), float(r.top - m.top), float(sz.cx), float(sz.cy)};
                 if (IsIconic(h) || !IntersectRect(&r, &m, &r))
                     q->from = {v.W * .5f, v.H, 2 * q->ratio, 2};
-                q->icon = v.gpu.appIcon(h, q->app.empty() ? nullptr : buf);
                 v.items.push_back(std::move(q));
                 return TRUE;
             },
             (LPARAM)this);
+        for (auto &q : items) {
+            auto old = std::find_if(previous.begin(), previous.end(), [&](auto &p) {
+                return p->hwnd == q->hwnd && p->ownerPid == q->ownerPid && p->ownerThread == q->ownerThread;
+            });
+            if (old != previous.end())
+                q->icon = std::move((*old)->icon);
+            if (!q->icon)
+                q->icon = gpu.appIcon(q->hwnd, q->app.c_str());
+            q->app.erase(0, q->app.rfind(L'\\') + 1);
+        }
         if (style.sort)
             std::stable_sort(items.begin(), items.end(), [&](auto &a, auto &b) {
                 return style.sort == 1 ? a->app < b->app : a->name < b->name;
@@ -377,9 +391,24 @@ struct Overview {
         }
         reflow = {animate ? 0.f : 1.f, 0, 1};
     }
+#include "dismiss.hpp"
+    bool promote(HWND h) {
+        if (visible || !prepared || !h)
+            return false;
+        DWORD pid{};
+        DWORD thread = GetWindowThreadProcessId(h, &pid);
+        auto it = std::find_if(items.begin(), items.end(), [&](auto &q) {
+            return q->hwnd == h && q->ownerPid == pid && q->ownerThread == thread;
+        });
+        if (it == items.end())
+            return false;
+        std::rotate(items.begin(), it, it + 1);
+        return true;
+    }
     void warm() {
         if (visible)
             return;
+        quickReuseUntil = 0;
         POINT pt;
         GetCursorPos(&pt);
         GetMonitorInfo(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &monitor);
@@ -389,6 +418,8 @@ struct Overview {
         SetWindowPos(w, HWND_TOPMOST, r.left, r.top, int(W), int(H), SWP_NOACTIVATE);
         k = GetDpiForWindow(w) / 96.f;
         if (gpu.width != UINT(W) || gpu.height != UINT(H) || gpu.dpi != k) {
+            items.clear();
+            shown.clear();
             focus.reset();
             gpu = {};
             gpu.init(w, UINT(W), UINT(H), k);
@@ -397,7 +428,7 @@ struct Overview {
         style.sort = 0;
         shell.sync();
         enumerate();
-        miniatures();
+        mini.clear();
         if (style.material == 7 && shell.current >= 0)
             gpu.picture(shell.walls[shell.current], gpu.width);
         if (!focus.window && !layerFailed) {
@@ -419,9 +450,12 @@ struct Overview {
         if (closing)
             focus.conceal();
         closing = externalExit = false;
+        if (visible && !activate)
+            commitForeground = nullptr;
         exitDesktop = {};
     }
     void open(bool a, bool manual = false) {
+        quickReuseUntil = 0;
         keyboardOwnsSelection();
         pending = nullptr;
         KillTimer(w, 47);
@@ -437,6 +471,8 @@ struct Overview {
             return;
         }
         alt = a;
+        blockAltRelease = false;
+        afterDesktop = nullptr;
         style.load(a);
         filter.clear();
         activate = nullptr;
@@ -451,6 +487,9 @@ struct Overview {
         SetWindowPos(w, HWND_TOPMOST, r.left, r.top, int(W), int(H), SWP_NOACTIVATE);
         k = GetDpiForWindow(w) / 96.f;
         if (gpu.width != UINT(W) || gpu.height != UINT(H) || gpu.dpi != k) {
+            items.clear();
+            shown.clear();
+            prepared = false;
             focus.reset();
             gpu = {};
             gpu.init(w, UINT(W), UINT(H), k);
@@ -556,7 +595,18 @@ struct Overview {
             return;
         }
         moving = dropDesk = -1;
-        activate = commit && !shown.empty() ? shown[selected]->hwnd : nullptr;
+        activate = commit ? chosen() : nullptr;
+        if (activate && activate == dismiss.hwnd)
+            activate = nullptr;
+        if (activate) {
+            auto target = shown[selected];
+            DWORD pid{};
+            auto tid = GetWindowThreadProcessId(activate, &pid);
+            if (!tid || pid != target->ownerPid || tid != target->ownerThread)
+                activate = nullptr;
+        }
+        for (auto q : shown)
+            q->exitAnchor = q->content;
         opening = false;
         closing = true;
         externalExit = taskbar;
@@ -571,6 +621,9 @@ struct Overview {
         last = Clock::now();
         progress.v = 0;
         progress.target = 0;
+        if (activate)
+            exitDuration = std::min(exitDuration, alt ? .115f : .19f);
+        commitForeground = GetForegroundWindow();
         if (activate && exitDuration && exitStart > .6f) {
             auto q = shown[selected];
             RECT r{};
@@ -641,15 +694,9 @@ struct Overview {
             lastSwitch = S_OK;
             if (afterDesktop && !visible) {
                 DWORD pid{};
-                GetWindowThreadProcessId(afterDesktop, &pid);
-                if (pid == afterPid) {
-                    pending = afterDesktop;
-                    focusPid = pid;
-                    attempts = 0;
-                    LASTINPUTINFO info{sizeof info};
-                    GetLastInputInfo(&info);
-                    focusTime = info.dwTime;
-                    retryFocus();
+                auto tid = GetWindowThreadProcessId(afterDesktop, &pid);
+                if (tid && tid == afterThread && pid == afterPid) {
+                    focusTarget(afterDesktop);
                 }
             }
             afterDesktop = nullptr;
@@ -688,53 +735,98 @@ struct Overview {
         hide();
         requestDesktop(id);
     }
-    HWND pending{};
-    DWORD focusTime{}, focusPid{};
+    HWND pending{}, previousForeground{}, commitForeground{};
+    DWORD focusTime{}, focusPid{}, focusThread{};
+    ULONGLONG focusDeadline{};
     int attempts{};
+    void cancelFocus() {
+        pending = nullptr;
+        KillTimer(w, 47);
+    }
     void retryFocus() {
+        DWORD pid{};
+        HWND current = GetForegroundWindow();
         LASTINPUTINFO info{sizeof info};
         GetLastInputInfo(&info);
-        DWORD pid{};
-        GetWindowThreadProcessId(pending, &pid);
-        HWND current = GetForegroundWindow();
-        if (!pending || visible || pid != focusPid || !IsWindowVisible(pending) || attempts++ >= 7 ||
-            (current == pending && !IsIconic(pending) && attempts >= 5) ||
-            (attempts > 1 && info.dwTime != focusTime)) {
-            pending = nullptr;
-            KillTimer(w, 47);
+        if (!pending || visible || GetWindowThreadProcessId(pending, &pid) != focusThread ||
+            pid != focusPid || !IsWindowVisible(pending) || GetTickCount64() > focusDeadline ||
+            (current == pending && !IsIconic(pending)) || info.dwTime != focusTime ||
+            (current && current != previousForeground && current != w && current != pending)) {
+            cancelFocus();
             return;
         }
-        if (IsIconic(pending))
-            ShowWindowAsync(pending, SW_RESTORE);
-        if (current != pending) {
-            BOOL accepted = SetForegroundWindow(pending);
-            if (attempts == 2 && !accepted && !IsHungAppWindow(pending)) {
-                // Only called for an explicit user switch, never while browsing.
-                using SwitchWindow = void(WINAPI *)(HWND, BOOL);
-                static auto fn = reinterpret_cast<SwitchWindow>(
-                    GetProcAddress(GetModuleHandle(L"user32.dll"), "SwitchToThisWindow"));
-                if (fn)
-                    fn(pending, FALSE);
-            }
+        // Never reissue a restore or change the destination to a sibling.
+        if (!IsIconic(pending) && attempts < 2 && current != pending) {
+            ++attempts;
+            SetForegroundWindow(pending);
         }
-        SetTimer(w, 47, 42, nullptr);
+    }
+    void focusTarget(HWND target) {
+        cancelFocus();
+        if (!target || !IsWindowVisible(target))
+            return;
+        DWORD pid{};
+        if (!GetWindowThreadProcessId(target, &pid))
+            return;
+        if (!IsWindowEnabled(target)) {
+            HWND popup = GetLastActivePopup(target);
+            DWORD popupPid{};
+            GetWindowThreadProcessId(popup, &popupPid);
+            if (!popup || popupPid != pid ||
+                GetAncestor(popup, GA_ROOTOWNER) != GetAncestor(target, GA_ROOTOWNER) ||
+                !IsWindowEnabled(popup) || !IsWindowVisible(popup))
+                return;
+            target = popup;
+        }
+        previousForeground = GetForegroundWindow();
+        focusThread = GetWindowThreadProcessId(target, &focusPid);
+        if (!focusThread || focusPid != pid)
+            return;
+        LASTINPUTINFO info{sizeof info};
+        GetLastInputInfo(&info);
+        focusTime = info.dwTime;
+        focusDeadline = GetTickCount64() + 200;
+        pending = target;
+        attempts = 1;
+        if (IsIconic(target))
+            ShowWindowAsync(target, SW_RESTORE);
+        else if (previousForeground != target && !SetForegroundWindow(target) &&
+                 GetForegroundWindow()==previousForeground && IsWindowEnabled(target) &&
+                 !IsIconic(target) && GetWindowThreadProcessId(target,nullptr)==focusThread) {
+            // Request activation on the target's own queue without changing its size or waiting on it.
+            ShowWindowAsync(target, SW_SHOW);
+        }
+        if (GetForegroundWindow() == target && !IsIconic(target))
+            cancelFocus();
+        else
+            SetTimer(w, 47, 32, nullptr);
     }
     void hide() {
+        if (dismiss.hwnd) {
+            dismiss.post();
+            KillTimer(w, 48);
+            dismiss = {};
+        }
         GUID destination = exitDesktop;
         interruptExit();
         focus.conceal();
         if (previousMaterial != 0)
             backdrop(w, 0);
         previousMaterial = 0;
-        if (activate && IsWindow(activate)) {
-            HWND popup = GetLastActivePopup(activate);
-            if (!IsWindowEnabled(activate) && popup && IsWindowVisible(popup))
-                activate = popup;
-            if (IsIconic(activate))
-                ShowWindowAsync(activate, SW_RESTORE);
-            SetForegroundWindow(activate);
+        auto fgNow = GetForegroundWindow();
+        if (activate && destination == GUID_NULL && desktopGoal < 0 &&
+            (!commitForeground || !fgNow || fgNow == commitForeground || fgNow == activate || fgNow == w)) {
+            auto it = std::find_if(shown.begin(), shown.end(), [&](auto q) { return q->hwnd == activate; });
+            DWORD pid{};
+            auto thread = GetWindowThreadProcessId(activate, &pid);
+            if (it != shown.end() && (*it)->ownerPid == pid && (*it)->ownerThread == thread)
+                focusTarget(activate);
+            else if (returning && thread)
+                focusTarget(activate);
         }
+        commitForeground = nullptr;
         ShowWindow(w, SW_HIDE);
+        quickReuseUntil = quickActive && !remoteOnly && destination == GUID_NULL ? GetTickCount64() + 260 : 0;
         returning = false;
         stopRepeat();
         cancelHover();
@@ -760,19 +852,11 @@ struct Overview {
         desktopGoal = -1;
         if (destination != GUID_NULL)
             requestDesktop(destination);
-        if (activate && IsWindow(activate)) {
-            pending = activate;
-            GetWindowThreadProcessId(pending, &focusPid);
 
-            attempts = 0;
-            LASTINPUTINFO info{sizeof info};
-            GetLastInputInfo(&info);
-            focusTime = info.dwTime;
-            retryFocus();
-        }
         activate = nullptr;
     }
     void next(int d) {
+        blockAltRelease = false;
         keyboardOwnsSelection();
         if (quickActive) {
             quickMove(d);
@@ -784,6 +868,7 @@ struct Overview {
         queue();
     }
     void arrow(int key) {
+        blockAltRelease = false;
         keyboardOwnsSelection();
         bool horizontal = key == VK_LEFT || key == VK_RIGHT;
         int sign = (key == VK_LEFT || key == VK_UP) ? -1 : 1;
@@ -1075,6 +1160,7 @@ struct Overview {
             return;
         }
         bool active = false;
+        animateDismissal(dt);
         if (closing) {
             exitTime += std::min(.04f, dt);
             if (exitTime >= exitDuration || exitStart <= .004f) {
@@ -1146,7 +1232,16 @@ struct Overview {
             auto &a = *shown[i];
             auto b = mix(a.prior, a.to, reflow.p);
             float opacity = 1;
-            if (externalExit) {
+            if (closing && activate && !externalExit && a.exitAnchor.w > 0) {
+                float blend = std::clamp(p / std::max(.001f, exitStart), 0.f, 1.f);
+                b = a.exitAnchor;
+                if (a.hwnd == activate && !a.concealed) {
+                    b = mix(a.from, b, blend);
+                } else {
+                    opacity = blend * blend;
+                    b = mix({b.x + .035f * b.w, b.y + .035f * b.h, .93f * b.w, .93f * b.h}, b, blend);
+                }
+            } else if (externalExit) {
                 opacity = std::clamp(p / std::max(.01f, exitStart), 0.f, 1.f);
                 b = mix({b.x + .05f * b.w, b.y + .08f * b.h, .90f * b.w, .90f * b.h}, b, opacity);
             } else if (!style.origin && !(closing && a.hwnd == activate)) {
@@ -1177,6 +1272,11 @@ struct Overview {
             }
             if (closing && !externalExit)
                 opacity *= std::clamp(p * (a.hwnd == activate ? 9.f : 3.f), 0.f, 1.f);
+            if (dismiss.hwnd == a.hwnd) {
+                float t = overviewEase(focus.motion, dismiss.phase, true);
+                b = mix(b, {b.x + .15f * b.w, b.y + .15f * b.h - 18 * k, .70f * b.w, .70f * b.h}, t);
+                opacity *= 1 - t;
+            }
             a.content = b;
             bool sel = i == selected;
             float alpha = std::clamp((p - .68f) / .32f, 0.f, 1.f) * opacity;
@@ -1222,6 +1322,10 @@ struct Overview {
                 }
                 if (!a.thumb)
                     g.label(a.app, b, alpha);
+            }
+            if (a.hwnd == dismiss.hwnd) {
+                a.hit = {};
+                a.closeHit = {};
             }
             if (a.thumb) {
                 DWM_THUMBNAIL_PROPERTIES prop{};

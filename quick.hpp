@@ -114,30 +114,46 @@ int hover = -1, quickDrawn = 0;
 POINT lastPointer{};
 UINT quickAccent{};
 HWND afterDesktop{};
-DWORD afterPid{};
+DWORD afterPid{}, afterThread{};
 void finishQuick(bool commit) {
     Item *q = commit && !shown.empty() ? shown[selected] : nullptr;
     GUID id = q ? q->desktop : GUID_NULL;
     HWND target = q ? q->hwnd : nullptr;
+    if (q) {
+        afterPid = q->ownerPid;
+        afterThread = q->ownerThread;
+    }
     activate = id == GUID_NULL ? target : nullptr;
     hide();
     if (id != GUID_NULL && IsWindow(target)) {
         requestDesktop(id);
         afterDesktop = target;
-        GetWindowThreadProcessId(target, &afterPid);
     }
 }
 void quick(float d, bool end) {
     if (!quickActive) {
         if (end || visible)
             return;
-        if (!prepared)
+        cancelFocus();
+        afterDesktop = nullptr;
+        // A second swipe can arrive before the idle refresh. Keep the same
+        // DWM registrations for this short handoff, but still verify the desktop.
+        if (!prepared && GetTickCount64() >= quickReuseUntil)
             warm();
-        int old = shell.current;
-        auto ids = shell.ids;
-        shell.sync();
-        if (old != shell.current || ids != shell.ids)
-            enumerate();
+        if (shell.m) {
+            com_ptr<Space> current;
+            GUID id{};
+            if (shell.current < 0 || FAILED(shell.m->Current(current.put())) || !current ||
+                FAILED(current->Id(&id)) || id != shell.ids[shell.current]) {
+                if (FAILED(shell.sync()))
+                    return;
+                enumerate();
+            }
+        }
+        auto fg = GetForegroundWindow();
+        auto first = std::find_if(items.begin(), items.end(), [&](auto &item) { return item->hwnd == fg; });
+        if (first != items.end())
+            std::rotate(items.begin(), first, first + 1);
         std::erase_if(items, [](auto &i) { return !IsWindow(i->hwnd) || !IsWindowVisible(i->hwnd); });
         if (items.empty() && shell.api && shell.current >= 0)
             enumerate(true);

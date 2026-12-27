@@ -41,8 +41,12 @@ void CALLBACK changes(HWINEVENTHOOK, DWORD event, HWND h, LONG id, LONG, DWORD, 
             nativeEvents++;
     }
     if (!overview.visible && !GetParent(h) && !(GetWindowLong(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) {
+        if (event != EVENT_SYSTEM_FOREGROUND)
+            overview.quickReuseUntil = 0;
+        if (event == EVENT_SYSTEM_FOREGROUND && overview.promote(h))
+            return;
         overview.prepared = false;
-        SetTimer(host, 44, 65, nullptr);
+        SetTimer(host, 44, 140, nullptr);
     }
 }
 double firstMs = 0;
@@ -151,13 +155,14 @@ LRESULT CALLBACK mouseHook(int code, WPARAM msg, LPARAM data) {
                         return 1;
                     }
             // Leave the original click intact. Explorer owns the target and the foreground.
-            if (opened && taskbarPoint(((MSLLHOOKSTRUCT *)data)->pt))
-                PostMessage(host, taskbarExit, 0, 0);
+            if (opened || IsWindowVisible(host))
+                if (taskbarPoint(((MSLLHOOKSTRUCT *)data)->pt))
+                    PostMessage(host, taskbarExit, 0, 0);
         }
     }
     return CallNextHookEx(nullptr, code, msg, data);
 }
-// Raw Input is received by the existing hook message pump, independently of
+// Raw Input has a dedicated message pump independent of
 // desktop COM calls, thumbnail enumeration, WinUI layout and vsync.
 constexpr UINT touchBatch = WM_APP + 119;
 struct ContactFrame {
@@ -169,13 +174,48 @@ struct ContactFrame {
 std::mutex padLock;
 std::deque<ContactFrame> contactQueue;
 std::atomic<unsigned> reportCount{};
-std::atomic<bool> receivePad{};
+std::atomic<bool> receivePad{}, padReady{};
+std::atomic<unsigned> repairs{}, packets{};
+unsigned resets{}, batches{}, worstWait{};
+bool registeredPad(HWND sink) {
+    RAWINPUTDEVICE devices[32]{};
+    UINT count = 32;
+    if (GetRegisteredRawInputDevices(devices, &count, sizeof(RAWINPUTDEVICE)) == UINT(-1)) {
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+            return false;
+        std::vector<RAWINPUTDEVICE> all(count);
+        if (GetRegisteredRawInputDevices(all.data(), &count, sizeof(RAWINPUTDEVICE)) == UINT(-1))
+            return false;
+        for (auto &d : all)
+            if (d.usUsagePage == 13 && d.usUsage == 5 && d.hwndTarget == sink &&
+                (d.dwFlags & RIDEV_INPUTSINK))
+                return true;
+        return false;
+    }
+    for (UINT i = 0; i < count; ++i) {
+        auto d = devices[i];
+        if (d.usUsagePage == 13 && d.usUsage == 5 && d.hwndTarget == sink && (d.dwFlags & RIDEV_INPUTSINK))
+            return true;
+    }
+    return false;
+}
+void repairPad(HWND h) {
+    if (!registeredPad(h) && padSink(h)) {
+        ++repairs;
+        PostMessage(host, WM_INPUT_DEVICE_CHANGE, GIDC_REMOVAL, 0);
+    }
+}
 LRESULT CALLBACK inputProc(HWND h, UINT msg, WPARAM a, LPARAM b) {
+    if (msg == WM_TIMER && a == 1 && receivePad) {
+        repairPad(h);
+        return 0;
+    }
     if (msg == WM_INPUT_DEVICE_CHANGE && a == GIDC_REMOVAL && HANDLE(b) == pad.device) {
         pad.device = nullptr;
         PostMessage(host, WM_INPUT_DEVICE_CHANGE, a, b);
     }
     if (msg == WM_INPUT && receivePad) {
+        ++packets;
         pad.read(b, [](int n, float x, float y, unsigned ids) {
             reportCount = pad.reports;
             std::lock_guard lock(padLock);
@@ -191,7 +231,7 @@ LRESULT CALLBACK inputProc(HWND h, UINT msg, WPARAM a, LPARAM b) {
     }
     return DefWindowProc(h, msg, a, b);
 }
-void hookThread() {
+void padThread() {
     WNDCLASS raw{};
     raw.lpfnWndProc = inputProc;
     raw.hInstance = GetModuleHandle(nullptr);
@@ -199,6 +239,16 @@ void hookThread() {
     RegisterClass(&raw);
     rawWindow =
         CreateWindow(raw.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, raw.hInstance, nullptr);
+    if (rawWindow)
+        SetTimer(rawWindow, 1, 350, nullptr);
+    padReady = true;
+    MSG m;
+    while (GetMessage(&m, nullptr, 0, 0) > 0)
+        DispatchMessage(&m);
+    if (rawWindow)
+        DestroyWindow(rawWindow);
+}
+void hookThread() {
     MSG msg;
     PeekMessage(&msg, nullptr, 0, 0, PM_NOREMOVE);
     auto h = SetWindowsHookEx(WH_KEYBOARD_LL, keyboard, GetModuleHandle(nullptr), 0);
@@ -220,7 +270,8 @@ void reload() {
     HWND keep = overview.chosen();
     int index = overview.selected;
     overview.enumerate();
-    overview.miniatures();
+    if (overview.style.previews())
+        overview.miniatures();
     overview.layout(false);
     overview.restoreSelection(keep, index);
     overview.queue();
@@ -344,9 +395,10 @@ void context(int desk, int item) {
         report(s.move(overview.shown[item]->hwnd, -1));
     else if (id == 8)
         report(s.pinApp(overview.shown[item]->hwnd));
-    else if (id == 5)
-        PostMessage(overview.shown[item]->hwnd, WM_CLOSE, 0, 0);
-    else if (id == 6) {
+    else if (id == 5) {
+        overview.dismissWindow(item);
+        return;
+    } else if (id == 6) {
         overview.close(false);
         settings();
     } else if (id == 7)
@@ -368,33 +420,30 @@ void chord(WORD modifier) {
     }
     SendInput(4, in, sizeof(INPUT));
 }
-void syncInput(bool changed) {
-    if (!touching)
-        return;
-    UINT n = 0;
-    bool registered = false;
-    if (GetRegisteredRawInputDevices(nullptr, &n, sizeof(RAWINPUTDEVICE)) != UINT(-1) && n) {
-        std::vector<RAWINPUTDEVICE> devices(n);
-        if (GetRegisteredRawInputDevices(devices.data(), &n, sizeof(RAWINPUTDEVICE)) != UINT(-1))
-            for (auto &d : devices)
-                if (d.usUsagePage == 13 && d.usUsage == 5 && d.hwndTarget == rawWindow &&
-                    (d.dwFlags & RIDEV_INPUTSINK))
-                    registered = true;
+void resetPadInteraction() {
+    ++resets;
+    gesture = {};
+    auto &v = overview;
+    if (v.dragging) {
+        v.desktopGoal = -1;
+        v.exitDesktop = {};
+        v.activate = nullptr;
+        v.hide();
+        opened = false;
     }
-    if (!registered || changed) {
-        if (!overview.dragging && !gesture.axis && gesture.fingers < 3) {
-            gesture = {};
-        }
-        if (!registered || (changed && !overview.dragging))
-            registered = !!padSink(rawWindow);
-        TraceLoggingWrite(provider, "InputCheck", TraceLoggingBool(registered, "Registered"),
-                          TraceLoggingUInt32(reportCount.load(), "Reports"));
+}
+void syncInput() {
+    if (touching && rawWindow && !registeredPad(rawWindow)) {
+        if (receivePad)
+            PostMessage(rawWindow, WM_TIMER, 1, 0);
+        else
+            repairPad(rawWindow);
     }
 }
 void syncOverlay() {
     auto &v = overview;
     // The HID sink must remain recoverable even if Explorer is unavailable.
-    syncInput(false);
+    syncInput();
     if (v.visible)
         return;
     if ((!v.shell.api || !v.shell.m) && FAILED(v.shell.sync()))
@@ -421,14 +470,35 @@ void syncOverlay() {
             TraceLoggingWrite(provider, "RealignOverlay", TraceLoggingInt32(hr, "HRESULT"));
         }
     }
-    if (changed)
-        syncInput(true);
 }
 LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
     auto &v = overview;
     auto &s = v.shell;
     try {
         switch (msg) {
+        case WM_APP + 124:
+            switch (a) {
+            case 0:
+                return packets.load();
+            case 1:
+                return reportCount.load();
+            case 2:
+                return batches;
+            case 3:
+                return repairs.load();
+            case 4:
+                return resets;
+            case 5:
+                return worstWait;
+            case 6:
+                return gesture.axis | (v.dragging ? 16 : 0) | (v.visible ? 32 : 0) | (v.verifying ? 64 : 0);
+            case 7:
+                return registeredPad(rawWindow);
+            case 8:
+                return axes[1] + axes[2] + axes[3] + axes[4];
+            default:
+                return 0;
+            }
         case controllerStatus:
             return 4 | (enabled ? 1 : 0) | (touching ? 2 : 0);
         case CONFIG:
@@ -512,7 +582,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         case CANCEL:
             if (msg == ACCEPT && a == 1 && !v.alt)
                 return 0;
-            v.close(msg == ACCEPT && !testing);
+            v.close(msg == ACCEPT && !testing && !(a == 1 && v.blockAltRelease));
             opened = false;
             return 0;
         case SEARCH:
@@ -521,7 +591,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             v.keyboardOwnsSelection();
             if (a == VK_DELETE) {
                 if (!v.shown.empty())
-                    PostMessage(v.shown[v.selected]->hwnd, WM_CLOSE, 0, 0);
+                    v.dismissWindow(v.selected);
                 return 0;
             }
             if (a == VK_BACK) {
@@ -556,9 +626,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             return 0;
         }
         case WM_INPUT_DEVICE_CHANGE:
-            gesture = {};
-            if (v.dragging)
-                v.close(false);
+            resetPadInteraction();
             return 0;
         case WM_APP + 80: {
             com_ptr<IShellDispatch> desktop;
@@ -574,19 +642,46 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 std::lock_guard lock(padLock);
                 framesIn.swap(contactQueue);
             }
+            if (!framesIn.empty()) {
+                ++batches;
+                auto delay = GetTickCount64() - framesIn.front().time;
+                worstWait = std::max(worstWait, unsigned(delay));
+                if (delay >= 50)
+                    TraceLoggingWrite(provider, "TouchBacklog", TraceLoggingUInt64(delay, "QueuedMs"),
+                                      TraceLoggingUInt32(unsigned(framesIn.size()), "Frames"));
+            }
             for (auto [n, x, y, mask, tick] : framesIn) {
                 if (!touching)
                     break;
                 if (n < 0) {
-                    gesture = {};
-                    if (v.dragging)
-                        v.close(false);
+                    resetPadInteraction();
                     continue;
+                }
+                // A new set of contacts after a missing lift must not inherit a hidden drag.
+                if (gesture.fingers >= 3 && n >= 3 && tick > gesture.t + 240 &&
+                    (mask != gesture.ids || n != gesture.contacts || (v.dragging && !IsWindowVisible(w))))
+                    resetPadInteraction();
+                if (n >= 3 && gesture.fingers < 3) {
+                    DWORD cloak{};
+                    DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloak, sizeof cloak);
+                    if (cloak & DWM_CLOAKED_SHELL) {
+                        if (v.visible) {
+                            v.activate = nullptr;
+                            v.desktopGoal = -1;
+                            v.exitDesktop = {};
+                            v.hide();
+                        }
+                        syncOverlay();
+                    }
+                    if (!v.visible && v.dragging)
+                        resetPadInteraction();
                 }
                 static float dist = .28f;
                 static bool once = false;
                 static VerticalMotion vertical;
                 if (n >= 3 && gesture.fingers < 3) {
+                    v.cancelFocus();
+                    v.afterDesktop = nullptr;
                     dist = option(L"General", L"Distance", 28, 10, 90) * .01f;
                     once = option(L"General", L"OneSwipe", 0) != 0;
                     vertical = {};
@@ -598,9 +693,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                                  axes[axis]++;
                                  if (!v.visible)
                                      triggered = Clock::now();
-                                 if (!end && (axis == 3 || axis == 4) && v.closing && !v.dragging) {
-                                     v.activate = nullptr;
-                                     v.exitDesktop = {};
+                                 if (!end && v.closing && !v.dragging) {
                                      v.hide();
                                  }
                                  if (!end && v.switching && !v.dragging)
@@ -672,11 +765,13 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 if (v.dragging || v.progress.p < .95f)
                     return 0;
                 POINT cursor{};
-                if (!GetCursorPos(&cursor) || !v.pointerMoved(cursor))
+                if (!GetCursorPos(&cursor))
                     return 0;
                 POINT local = cursor;
                 ScreenToClient(w, &local);
                 if (item >= 0 && !v.shown[item]->hit.has(float(local.x), float(local.y)))
+                    return 0;
+                if (!v.pointerMoved(cursor))
                     return 0;
                 if (item >= 0 && item != v.selected) {
                     v.selected = item;
@@ -740,7 +835,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             } else if (item >= 0 && pressed == item) {
                 auto q = v.shown[item];
                 if (q->closeHit.has(x, y) && q->closeHit.has(v.downX, v.downY))
-                    PostMessage(q->hwnd, WM_CLOSE, 0, 0);
+                    v.dismissWindow(item);
                 else {
                     v.selected = item;
                     v.close(true);
@@ -762,7 +857,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             v.activate = nullptr;
             v.afterDesktop = nullptr;
             v.desktopGoal = -1;
-            if (v.visible)
+            if (v.visible && !v.externalExit)
                 v.close(false, true);
             opened = false;
             return 0;
@@ -770,6 +865,11 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             taskButtons.refresh();
             return 0;
         case WM_TIMER:
+            if (a == 48) {
+                v.checkDismissal();
+                opened = v.visible && !v.closing;
+                return 0;
+            }
             if (a == 49) {
                 v.repeatTouch();
                 return 0;
@@ -800,11 +900,11 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             }
             if (a == 44) {
                 KillTimer(w, 44);
-                if (!v.visible && !v.verifying)
+                if (!v.visible && !v.verifying && !v.prepared && !gesture.axis)
                     v.warm();
             }
-            if (a == 42 && v.visible && !v.switching && !v.quickActive && !v.returning && !v.dragging &&
-                !GetCapture() && v.progress.target > 0) {
+            if (a == 42 && !v.dismiss.hwnd && v.visible && !v.switching && !v.quickActive && !v.returning &&
+                !v.dragging && !GetCapture() && v.progress.target > 0) {
                 auto old = s.names;
                 int cur = s.current;
                 s.sync();
@@ -823,7 +923,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 if (!v.visible && !v.verifying)
                     syncOverlay();
                 else
-                    syncInput(false);
+                    syncInput();
             }
             if (a == 43 && guard && WaitForSingleObject(guard, 0) == WAIT_OBJECT_0) {
                 stopTouch();
@@ -936,7 +1036,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int) {
                               WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     auto objects = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, nullptr, changes, 0, 0,
                                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    std::thread thread;
+    std::thread thread, receiver;
     if (!demo || trial) {
         thread = std::thread(hookThread);
         while (!ready)
@@ -946,6 +1046,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int) {
             MessageBox(nullptr, L"无法启用快捷键。", L"TaskViewX", MB_ICONERROR);
             return 2;
         }
+    }
+    if (!demo || trial) {
+        receiver = std::thread(padThread);
+        while (!padReady)
+            Sleep(1);
     }
     HANDLE stopWatch = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     std::thread watcher;
@@ -1009,6 +1114,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int) {
     UnhookWinEvent(fg);
     UnhookWinEvent(objects);
     stopTouch();
+    if (receiver.joinable()) {
+        PostThreadMessage(GetThreadId(receiver.native_handle()), WM_QUIT, 0, 0);
+        receiver.join();
+    }
     taskButtons.close();
     if (watcher.joinable()) {
         SetEvent(stopWatch);

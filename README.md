@@ -4,7 +4,7 @@
 
 Windows 11 上的任务视图和窗口切换器。可分别定制 Win + Tab、Alt + Tab，支持实时窗口预览和精确式触控板手势。
 
-[下载 0.10.0 预览版安装程序](https://github.com/luolangaga/TaskViewX/releases/download/v0.10.0/TaskViewX-0.10.0-preview-x64.exe) · [兼容性](COMPATIBILITY.md) · [性能记录](PERFORMANCE.md)
+[发布页](https://github.com/luolangaga/TaskViewX/releases)（安装包暂未发布） · [兼容性](COMPATIBILITY.md) · [性能记录](PERFORMANCE.md)
 
 ## 键盘和鼠标选择
 

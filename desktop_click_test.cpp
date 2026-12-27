@@ -12,8 +12,144 @@ int main(int argc, char **argv) {
     host = v.w =
         CreateWindowEx(WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST, wc.lpszClassName,
                        L"TaskViewX QA", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, wc.hInstance, nullptr);
-    if (!host || FAILED(v.shell.connect()) || FAILED(v.shell.sync()) || v.shell.spaces.size() < 2)
+    if (!host || FAILED(v.shell.connect()) || FAILED(v.shell.sync()) ||
+        (argc == 1 && v.shell.spaces.size() < 2))
         return 1;
+    if (argc == 2 && std::string(argv[1]) == "recovery") {
+        std::thread input(padThread);
+        while (!padReady)
+            Sleep(1);
+        bool ok = rawWindow && padSink(rawWindow);
+        receivePad = true;
+        RAWINPUTDEVICE drop{13, 5, RIDEV_REMOVE, nullptr};
+        for (int i = 0; i < 3 && ok; i++) {
+            auto start = GetTickCount64();
+            ok = !!RegisterRawInputDevices(&drop, 1, sizeof drop);
+            while (!registeredPad(rawWindow) && GetTickCount64() - start < 1000)
+                Sleep(5);
+            ok = ok && registeredPad(rawWindow);
+            printf("watchdog recovered=%d ms=%llu\n", ok, GetTickCount64() - start);
+        }
+        receivePad = false;
+        PostThreadMessage(GetThreadId(input.native_handle()), WM_QUIT, 0, 0);
+        input.join();
+        if (!ok)
+            return 112;
+        touching = true;
+        v.warm();
+        auto now = GetTickCount64();
+        contactQueue = {{3, .5f, .8f, 7, now}, {3, .5f, .5f, 7, now + 10}};
+        SendMessage(host, touchBatch, 0, 0);
+        v.frame();
+        if (!v.visible || !v.dragging)
+            return 113;
+        contactQueue = {{3, .5f, .5f, 14, now + 400}, {3, .72f, .5f, 14, now + 412}};
+        SendMessage(host, touchBatch, 0, 0);
+        ok = v.quickActive && v.dragging && gesture.axis == 3 && resets == 1;
+        printf("missing lift to new horizontal=%d\n", ok);
+        resetPadInteraction();
+        return ok ? 0 : 114;
+    }
+    if (argc == 2 && std::string(argv[1]) == "dismiss") {
+        for (int mode = 0; mode < 3; ++mode) {
+            auto target =
+                CreateWindowEx(WS_EX_APPWINDOW, L"STATIC", L"TaskViewX.CloseFixture", WS_OVERLAPPEDWINDOW, 30,
+                               30, 720, 480, nullptr, nullptr, wc.hInstance, nullptr);
+            if (!target)
+                return 101;
+            ShowWindow(target, SW_SHOWNOACTIVATE);
+            v.warm();
+            v.open(mode == 2, true);
+            auto q = std::make_unique<Item>();
+            q->hwnd = target;
+            q->ownerThread = GetWindowThreadProcessId(target, &q->ownerPid);
+            q->raise(host);
+            q->name = L"Close fixture";
+            q->from = {30, 30, 720, 480};
+            q->ratio = 1.5f;
+            v.items.insert(v.items.begin(), std::move(q));
+            v.style.titles = v.style.caption = v.style.closeButton = 1;
+            v.style.speed = 28;
+            v.layout(false);
+            v.selected = 0;
+            v.opening = false;
+            v.progress = {1, 0, 1};
+            v.frame();
+            if (v.chosen() != target)
+                return 102;
+            auto original = v.shown[0]->content.w;
+            if (mode == 0) {
+                auto b = v.shown[0]->closeHit;
+                if (!b.w)
+                    return 103;
+                auto xy = MAKELPARAM(int(b.x + b.w / 2), int(b.y + b.h / 2));
+                for (auto p : v.shown)
+                    if (p->hwnd != target && p->hit.has(b.x + b.w / 2, b.y + b.h / 2))
+                        return 104;
+                SendMessage(host, WM_LBUTTONDOWN, MK_LBUTTON, xy);
+                SendMessage(host, WM_LBUTTONUP, 0, xy);
+            } else
+                SendMessage(host, SEARCH, VK_DELETE, 0);
+            if (v.dismiss.hwnd != target)
+                return 105;
+            int shrinkFrames = 0;
+            bool shrank = false;
+            while (v.queued && !v.dismiss.posted && shrinkFrames++ < 120) {
+                Sleep(4);
+                v.frame();
+                if (!v.dismiss.posted && v.shown[0]->content.w < original * .94f && IsWindow(target))
+                    shrank = true;
+            }
+            MSG m{};
+            if (!shrank || !PeekMessage(&m, target, WM_CLOSE, WM_CLOSE, PM_REMOVE) ||
+                PeekMessage(&m, target, WM_CLOSE, WM_CLOSE, PM_NOREMOVE))
+                return 106;
+            if (mode != 1)
+                SendMessage(target, WM_CLOSE, 0, 0);
+            v.dismiss.deadline = 0;
+            v.checkDismissal();
+            if (mode == 2) {
+                SendMessage(host, ACCEPT, 1, 0);
+                if (v.activate)
+                    return 107;
+            }
+            for (int i = 0; i < 150 && v.queued; i++) {
+                Sleep(3);
+                v.frame();
+            }
+            bool retained =
+                std::any_of(v.items.begin(), v.items.end(), [&](auto &i) { return i->hwnd == target; });
+            if (retained != (mode == 1) || v.dismiss.hwnd)
+                return 108;
+            printf("mode=%d animationFrames=%d shrink=%d retained=%d PASS\n", mode, shrinkFrames, shrank,
+                   retained);
+            if (mode == 1)
+                DestroyWindow(target);
+            v.hide();
+        }
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "timing") {
+        v.warm();
+        for (int i = 0; i < 5; i++) {
+            auto start = Clock::now();
+            v.warm();
+            auto warmed = Clock::now();
+            v.prepared = false;
+            v.quick(0, false);
+            auto openedAt = Clock::now();
+            printf("windows=%zu warm_ms=%.2f quick_prepare_ms=%.2f\n", v.items.size(),
+                   std::chrono::duration<double, std::milli>(warmed - start).count(),
+                   std::chrono::duration<double, std::milli>(openedAt - warmed).count());
+            v.hide();
+            auto repeat = Clock::now();
+            v.quick(0, false);
+            printf("rapid_prepare_ms=%.2f\n",
+                   std::chrono::duration<double, std::milli>(Clock::now() - repeat).count());
+            v.hide();
+        }
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "selection") {
         for (bool alt : {false, true}) {
             v.warm();
@@ -75,7 +211,7 @@ int main(int argc, char **argv) {
     }
     if (argc > 1) {
         bool success = true;
-        if (argc <= 3) {
+        if (argc <= 3 && std::string(argv[1]) != "direct") {
             auto stop = CreateEvent(nullptr, TRUE, TRUE, nullptr);
             std::thread identify(watchButtons, stop);
             identify.join();

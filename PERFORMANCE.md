@@ -1,5 +1,18 @@
 # TaskViewX 性能报告
 
+## 输入恢复与关闭动画回归（未发布）
+
+Windows 11 Build 26300，Release x64。以下命令使用本地测试程序，数据只代表本机短时回归。
+
+- `DesktopClickTest recovery` 在测试进程移除自己的 Raw Input 注册，专用线程三次恢复耗时 360、406、328 ms。另一次回放省略松手报告，更换触点后成功进入横滑。测试未模拟驱动停止上报时注册仍有效的情况。
+- `DesktopClickTest dismiss` 用临时窗口验证关闭按钮、Delete、拒绝关闭和松开 Alt。三轮收缩分别绘制 12、12、10 次。拒绝关闭后保留卡片。
+- `DesktopClickTest timing` 在 32 个窗口下测得优化前快速切换准备时间中位数 62.36 ms，复用图标后为 14.65 ms，紧接着再次打开为 3.42 ms。均为五次调用，不含上屏时间。
+- 真实桌面往返切换及切换后上滑回放通过。最小化窗口恢复、快速切换与任务栏让出焦点通过。普通窗口点击测试曾出现选中正确但前台焦点未保持的情况，仍需验证。
+
+在运行新版常驻程序时，`input-status.ps1` 查看进程内累计计数。Packets 是原始输入包数，Reports 是已解析报告数，Batches 是主线程处理批次，AxisEvents 是已识别方向的回调数。Registered 为 1 仅表示已注册。Repairs 是重注册次数，Resets 是状态清理次数，MaxQueueMs 是本次运行最大排队时间。读取失败显示 -1。计数不包含标题或触点位置。
+
+本轮没有 ETW、WPA 或 PresentMon 端到端延迟数据，不能推断触控板 P95 或间歇性失效已解决。
+
 ## 0.9 布局回归
 
 [布局组合测试](reports/styles09.txt)使用 Release 构建与本机真实窗口，验证布局与命中区域。没有新增 ETW、WPA 或 PresentMon 测量结果。
