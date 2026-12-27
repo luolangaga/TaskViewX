@@ -1,0 +1,6 @@
+button probe unavailable
+removed=1 recovered=1 next gesture visible=1 cloak=0 scrub dest=1 actual=1 hr=00000000 expired=0
+removed=1 recovered=1 next gesture visible=1 cloak=0 scrub dest=0 actual=0 hr=00000000 expired=0
+enterFrames=24 settled=1 hitHost=1 class=TaskViewX.ClickTest rootLayer=0 pt=1292,75 rechecked=1 top click=2 expected=B actual=2 id=B hr=00000000
+enterFrames=50 settled=1 hitHost=1 class=TaskViewX.ClickTest rootLayer=0 pt=900,1542 rechecked=0 bottom click=1 expected=A actual=1 id=A hr=00000000
+zero_hidden=1 reverse=1 settled_hidden=1

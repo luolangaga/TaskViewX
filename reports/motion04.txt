@@ -1,0 +1,6 @@
+alt=0 cards=1 fromWindow=1 windows=3 pause_420ms_extra_presents=0 reverse_geometry=PASS
+drag_delta=(220,145) reorder=PASS
+alt=1 cards=1 fromWindow=1 windows=3 pause_420ms_extra_presents=0 reverse_geometry=PASS
+drag_delta=(220,145) reorder=PASS
+four-finger scrub and cancel PASS
+full slide half hold 250ms, velocity, reverse and cancel PASS

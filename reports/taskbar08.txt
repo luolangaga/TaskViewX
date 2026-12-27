@@ -1,0 +1,1 @@
+taskbar blocked=0 exitFrames=11 hidden=1 foreground=1

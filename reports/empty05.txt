@@ -1,0 +1,2 @@
+remote candidates=3 visible previews=3 desktopMode=1
+only remote windows, cancel without changing desktop PASS

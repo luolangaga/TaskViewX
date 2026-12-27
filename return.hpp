@@ -1,0 +1,223 @@
+// Included in Overview. Each desktop remembers only windows hidden by this gesture.
+struct Recall {
+    HWND hwnd;
+    DWORD pid;
+    bool maximized;
+    Box rect;
+    bool valid() const {
+        DWORD actual{};
+        return GetWindowThreadProcessId(hwnd, &actual) && pid == actual && IsWindowVisible(hwnd);
+    }
+};
+struct Group {
+    GUID id;
+    std::vector<Recall> list;
+};
+std::vector<Group> histories;
+std::vector<Recall> transition;
+GUID returnId{};
+bool returning = false, restoreMode = false;
+Spring retreat{};
+int handoff = 0;
+Clock::time_point handoffTime{};
+float handoffFade = 0;
+Group &history(GUID id) {
+    for (auto &group : histories)
+        if (group.id == id)
+            return group;
+    histories.push_back({id, {}});
+    return histories.back();
+}
+bool startReturn(bool up) {
+    if (visible)
+        return false;
+    if (!prepared)
+        warm();
+    auto ids = shell.ids;
+    int previous = shell.current;
+    if (FAILED(shell.sync()) || shell.current < 0)
+        return false;
+    if (previous != shell.current || ids != shell.ids)
+        enumerate();
+    returnId = shell.ids[shell.current];
+    auto &memory = history(returnId).list;
+    transition.clear();
+    for (auto &item : items) {
+        HWND h = item->hwnd;
+        if (!IsWindowVisible(h) || IsIconic(h))
+            continue;
+        DWORD pid{}, cloak{};
+        DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloak, sizeof cloak);
+        RECT r{};
+        if (cloak || !GetWindowRect(h, &r) || !GetWindowThreadProcessId(h, &pid))
+            continue;
+        auto m = monitor.rcWork;
+        transition.push_back({h,
+                              pid,
+                              IsZoomed(h) != FALSE,
+                              {float(r.left - m.left), float(r.top - m.top), float(r.right - r.left),
+                               float(r.bottom - r.top)}});
+    }
+    if (up) {
+        // An application opened since Show Desktop should get normal overview semantics.
+        if (!transition.empty()) {
+            memory.clear();
+            return false;
+        }
+        for (auto &a : memory) {
+            if (a.valid() && IsIconic(a.hwnd) &&
+                std::any_of(items.begin(), items.end(), [&](auto &q) { return q->hwnd == a.hwnd; }))
+                transition.push_back(a);
+        }
+    }
+    if (transition.empty())
+        return false;
+    for (auto it = transition.rbegin(); it != transition.rend(); ++it)
+        for (auto &q : items)
+            if (q->hwnd == it->hwnd) {
+                q->from = it->rect;
+                q->raise(w);
+                shown.push_back(q.get());
+            }
+    gpu.picture(shell.walls[shell.current], gpu.width);
+    backdrop(w, 0);
+    previousMaterial = 0;
+    restoreMode = up;
+    prepared = false;
+    visible = dragging = returning = true;
+    gesture = 1;
+    retreat = {};
+    handoff = 0;
+    handoffFade = 0;
+    activate = nullptr;
+    desktopGoal = -1;
+    last = Clock::now();
+    return true;
+}
+void returnMotion(float d, float speed, bool end, bool once) {
+    if (!dragging)
+        return;
+    float direction = restoreMode ? 1.f : -1.f;
+    float pos = std::clamp(direction * d, 0.f, 1.f);
+    if (!once)
+        retreat.p = pos;
+    if (once || end) {
+        retreat.v = once ? 0.f : std::clamp(direction * speed, -4.f, 4.f);
+        retreat.target = (once || (pos > .08f && pos + .10f * retreat.v > .38f)) ? 1.f : 0.f;
+        last = Clock::now();
+        dragging = false;
+    }
+    queue();
+}
+void applyReturn() {
+    if (FAILED(shell.sync()) || shell.current < 0 || shell.ids[shell.current] != returnId) {
+        hide();
+        return;
+    }
+    auto &memory = history(returnId).list;
+    memory.clear();
+    for (auto it = transition.rbegin(); it != transition.rend(); ++it) {
+        auto &a = *it;
+        if (!a.valid())
+            continue;
+        BOOL current = TRUE;
+        if (shell.api && SUCCEEDED(shell.api->IsWindowOnCurrentVirtualDesktop(a.hwnd, &current)) && !current)
+            continue;
+        if (restoreMode) {
+            if (IsIconic(a.hwnd))
+                ShowWindowAsync(a.hwnd, a.maximized ? SW_SHOWMAXIMIZED : SW_RESTORE);
+        } else if (!IsIconic(a.hwnd) && ShowWindowAsync(a.hwnd, SW_SHOWMINNOACTIVE))
+            memory.push_back(a);
+    }
+    std::reverse(memory.begin(), memory.end());
+    if (restoreMode && transition.front().valid())
+        activate = transition.front().hwnd;
+    handoff = 1;
+    handoffTime = Clock::now();
+}
+void renderReturn(float dt) {
+    if (handoff > 0) {
+        bool busy = false;
+        for (auto &a : transition)
+            if (a.valid() && (IsIconic(a.hwnd) != FALSE) == restoreMode)
+                busy = true;
+        // Iconic state can change before the last native minimize frame reaches DWM.
+        float elapsed = std::chrono::duration<float>(Clock::now() - handoffTime).count();
+        if ((!busy && elapsed > .145f) || elapsed > .48f) {
+            handoffFade = std::min(1.f, handoffFade + std::min(dt, .03f) / .095f);
+            if (handoffFade >= 1.f) {
+                hide();
+                return;
+            }
+        }
+        queue();
+    } else if (!dragging) {
+        retreat.step(dt, 34, 1.f);
+        if (std::abs(retreat.p - retreat.target) < .005f) {
+            if (!retreat.target) {
+                hide();
+                return;
+            }
+            retreat.p = 1;
+            handoff = -1;
+        }
+        queue();
+    }
+    float p = std::clamp(restoreMode ? 1 - retreat.p : retreat.p, 0.f, 1.f);
+    auto &g = gpu;
+    g.ctx->BeginDraw();
+    float alpha = 1 - handoffFade * handoffFade * (3 - 2 * handoffFade);
+    auto wallpaper = g.picture(shell.walls[shell.current], g.width);
+    g.ctx->Clear(ColorF(0x202020u, wallpaper ? 0.f : alpha));
+    g.cover(wallpaper, wallpaperArea(), alpha);
+    for (auto q : shown) {
+        if (!q->thumb)
+            continue;
+        Box from = q->from;
+        float tx = W * .5f + (from.x + from.w * .5f - W * .5f) * .18f;
+        Box to{tx - from.w * .045f, H + 12 * k, from.w * .09f, from.h * .09f};
+        Box b = mix(from, to, p);
+        b.y -= std::sin(p * 3.14159265f) * H * .055f;
+        DWM_THUMBNAIL_PROPERTIES props{};
+        props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY;
+        props.rcDestination = b.pixels();
+        props.opacity = BYTE(255 * alpha * std::clamp((1 - p) * 2.25f, 0.f, 1.f));
+        props.fVisible = props.opacity > 0;
+        DwmUpdateThumbnailProperties(q->thumb, &props);
+    }
+    g.finish();
+    if (!IsWindowVisible(w))
+        ShowWindow(w, SW_SHOWNOACTIVATE);
+    if (handoff < 0) {
+        DwmFlush();
+        applyReturn();
+    }
+}
+void verticalInput(float delta, float speed, bool end, bool once, VerticalMotion &gate) {
+    if (quickActive || switching) {
+        if (delta < 0 && !end)
+            close(false);
+        return;
+    }
+    if (once) {
+        int action = gate.swipe(delta, end);
+        if (!action)
+            return;
+        if (!visible && startReturn(action > 0)) {
+            returnMotion(delta, speed, true, true);
+            return;
+        }
+        if (action > 0)
+            open(false);
+        else
+            close(false);
+        return;
+    }
+    if (!visible && !end)
+        startReturn(delta > 0);
+    if (returning) {
+        returnMotion(delta, speed, end, false);
+        return;
+    }
+    touch(1, delta, speed, end);
+}

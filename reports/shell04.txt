@@ -1,0 +1,6 @@
+build=26300 count=3 current=1 target=2
+desktop 1 A
+desktop 2 B
+desktop 3 C
+Go=00000000 current=2 host_cloak=0 current=2 host_cloak=0 current=2 host_cloak=0
+Go=00000000 current=1 host_cloak=0 current=1 host_cloak=0 current=1 host_cloak=0

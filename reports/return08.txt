@@ -1,0 +1,8 @@
+Xaml=1 hr=00000000
+reverse down before release cancels PASS
+oneSwipe=0 hidden=1/1 remembered=2
+restore both, leave previously minimized alone PASS
+next swipe up opens overview PASS
+oneSwipe=1 hidden=1/1 remembered=2
+restore both, leave previously minimized alone PASS
+next swipe up opens overview PASS

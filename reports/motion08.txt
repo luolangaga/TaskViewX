@@ -1,0 +1,25 @@
+Xaml=1 hr=00000000
+workArea=1 foregroundLayer=1 origin=17
+raw=0.49 chosen=17 ring=1030.0
+raw=0.61 chosen=18 ring=1874.0
+raw=0.51 chosen=18 ring=1874.0
+raw=0.48 chosen=18 ring=1874.0
+raw=0.39 chosen=17 ring=1030.0
+raw=1.00 chosen=18 ring=1874.0
+single stop stable, width=410 slots=3 delay=420 rate=4
+edge extension delay PASS. regular=235ms extreme=89ms reverse stop index=19
+overshoot at both ends, reverse one slot PASS
+both endpoints clamped. live=3 windows=35
+alt=0 cards=0 fromWindow=0 windows=35 pause_420ms_extra_presents=0 reverse_geometry=PASS
+drag_delta=(220,145) reorder=PASS
+exit frames=22 hidden=1
+alt=1 cards=0 fromWindow=0 windows=35 pause_420ms_extra_presents=0 reverse_geometry=PASS
+drag_delta=(220,145) reorder=PASS
+exit frames=16 hidden=1
+desk raw=0.00 chosen=0 x=784.0
+desk raw=0.52 chosen=0 x=784.0
+desk raw=0.65 chosen=1 x=1228.0
+desk raw=0.48 chosen=1 x=1228.0
+desk raw=0.38 chosen=0 x=784.0
+four-finger scrub and cancel PASS
+full slide half hold 250ms, velocity, reverse and cancel PASS

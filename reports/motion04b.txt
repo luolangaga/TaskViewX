@@ -1,0 +1,8 @@
+quick selected=1 icons=42 windows=42 queued=0 material=0
+quick reverse and immediate cancel PASS
+alt=0 cards=1 fromWindow=0 windows=42 pause_420ms_extra_presents=0 reverse_geometry=PASS
+drag_delta=(220,145) reorder=PASS
+alt=1 cards=0 fromWindow=0 windows=42 pause_420ms_extra_presents=0 reverse_geometry=PASS
+drag_delta=(220,145) reorder=PASS
+four-finger scrub and cancel PASS
+full slide half hold 250ms, velocity, reverse and cancel PASS

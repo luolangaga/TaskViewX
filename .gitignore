@@ -1,0 +1,8 @@
+build/
+dist/
+*.etl
+*.csv
+!reports/wpa1.csv
+!reports/wpa2.csv
+*.log
+deps/

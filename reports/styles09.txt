@@ -1,0 +1,2 @@
+Xaml=1 hr=00000000
+styles=128 caption placement, bar placement, visibility, close hit regions PASS

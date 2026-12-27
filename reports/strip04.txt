@@ -1,0 +1,1 @@
+full=0 offset=0.500000 tabs=3 visible=10 visible=2 visible=1

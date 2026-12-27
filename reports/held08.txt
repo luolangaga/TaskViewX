@@ -1,0 +1,1 @@
+heldSelection=1 valid=1 iconic=0 attempts=5 pending=0 class=Static inputChanged=0 releasedForeground=1 repeatStopped=1

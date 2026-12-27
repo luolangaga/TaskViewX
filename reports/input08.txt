@@ -1,0 +1,8 @@
+cache=1
+setting 17 hr=00000000 value=0
+setting 18 hr=00000000 value=0
+101 vertical positions / one swipe latch PASS
+pause reverse release spring PASS
+four down and three after missing lift PASS
+3 -> 2 -> 3 pause, reverse, single release PASS
+4 -> 3 -> 4 pause, reverse, single release PASS

@@ -1,0 +1,21 @@
+quick 0.00 -> 1156.0 px
+quick 0.25 -> 1248.5 px
+quick 0.50 -> 1452.0 px
+quick 0.75 -> 1655.5 px
+quick 1.00 -> 1748.0 px
+quick selected=1 icons=39 windows=39 queued=0 material=0
+live=3 ring=1748.0 width=568.0
+keep panel, animated navigation PASS
+quick reverse and immediate cancel PASS
+alt=0 cards=0 fromWindow=1 windows=39 pause_420ms_extra_presents=0 reverse_geometry=PASS
+drag_delta=(220,145) reorder=PASS
+alt=1 cards=0 fromWindow=0 windows=39 pause_420ms_extra_presents=0 reverse_geometry=PASS
+drag_delta=(220,145) reorder=PASS
+desktop 0.00 -> 784.0 px
+desktop 0.25 -> 853.4 px
+desktop 0.50 -> 1006.0 px
+desktop 0.75 -> 1158.6 px
+desktop 1.00 -> 1228.0 px
+desktop 0.50 -> 1006.0 px
+four-finger scrub and cancel PASS
+full slide half hold 250ms, velocity, reverse and cancel PASS

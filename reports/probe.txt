@@ -1,0 +1,26 @@
+build=26300 public=1 manager=00000000 sync=00000000 count=2 current=0 collection=1 pins=1
+SPI=1 present=1 active=1 contacts=5
+RIDEV_INPUTSINK=1
+PTP bytes=30 links=6 values=17
+report=4 link=1 usage=d:51 max=5
+report=4 link=1 usage=1:30 max=3684
+report=4 link=1 usage=1:31 max=2176
+report=4 link=2 usage=d:51 max=5
+report=4 link=2 usage=1:30 max=3684
+report=4 link=2 usage=1:31 max=2176
+report=4 link=3 usage=d:51 max=5
+report=4 link=3 usage=1:30 max=3684
+report=4 link=3 usage=1:31 max=2176
+report=4 link=4 usage=d:51 max=5
+report=4 link=4 usage=1:30 max=3684
+report=4 link=4 usage=1:31 max=2176
+report=4 link=5 usage=d:51 max=5
+report=4 link=5 usage=1:30 max=3684
+report=4 link=5 usage=1:31 max=2176
+report=4 link=0 usage=d:56 max=65535
+report=4 link=0 usage=d:54 max=127
+hook=1 tagged_Tab_events_suppressed=2
+create=00000000
+temporary count=3 rename=00000000
+remove temporary=00000000
+after=2

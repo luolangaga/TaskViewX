@@ -1,0 +1,6 @@
+button surface hit=1 routed=1
+scrub dest=1 actual=1 hr=00000000 expired=0
+scrub dest=0 actual=0 hr=00000000 expired=0
+top click=2 expected=B actual=2 id=B hr=00000000
+bottom click=1 expected=A actual=1 id=A hr=00000000
+zero_hidden=1 reverse=1 settled_hidden=1

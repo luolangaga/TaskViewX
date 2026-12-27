@@ -1,0 +1,6 @@
+exit=0 alt=0 win=0 thumbnails=37 frame_calls=162 last_dispatch_to_submit_ms=28.149
+raw=750 three=210 four=0 vertical=41 horizontal=150 desktop=0
+cache=1
+setting 17 hr=00000000 value=1
+setting 18 hr=00000000 value=2
+pause reverse release spring PASS

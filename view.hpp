@@ -1,0 +1,1303 @@
+#pragma once
+#include "gpu.hpp"
+#include "focus.hpp"
+#include "touch.hpp"
+#include <chrono>
+#include <memory>
+#include <cwctype>
+#include <winrt/Windows.UI.ViewManagement.h>
+using Clock = std::chrono::steady_clock;
+struct Item {
+    com_ptr<ID2D1Bitmap> icon;
+    HWND hwnd{};
+    GUID desktop{};
+    HTHUMBNAIL thumb{};
+    wstring name, app;
+    Box from, to, hit, prior, content, closeHit, labelBox;
+    bool concealed = false;
+    void raise(HWND dest) {
+        HTHUMBNAIL fresh{};
+        if (SUCCEEDED(DwmRegisterThumbnail(dest, hwnd, &fresh))) {
+            if (thumb)
+                DwmUnregisterThumbnail(thumb);
+            thumb = fresh;
+        }
+    }
+    float ratio = 1;
+    ~Item() {
+        if (thumb)
+            DwmUnregisterThumbnail(thumb);
+    }
+};
+inline wstring lower(wstring s) {
+    for (auto &c : s)
+        c = wchar_t(towlower(c));
+    return s;
+}
+struct Overview {
+    HWND w{};
+    DesktopShell shell;
+    Style style;
+    GPU gpu;
+    FocusLayer focus;
+    bool layerFailed = false;
+    std::vector<std::unique_ptr<Item>> items;
+    std::vector<Item *> shown;
+    std::vector<Box> tabs;
+    std::vector<GUID> tabIds;
+    wstring imagePath;
+    struct Mini {
+        std::unique_ptr<Item> q;
+        GUID id;
+        RECT crop;
+        bool onScreen = false;
+    };
+    std::vector<Mini> mini;
+    void miniatures() {
+        mini.clear();
+        if (!shell.api || shell.current < 0)
+            return;
+        EnumWindows(
+            [](HWND h, LPARAM l) -> BOOL {
+                auto &v = *(Overview *)l;
+                DWORD pid;
+                GetWindowThreadProcessId(h, &pid);
+                if (pid == GetCurrentProcessId() || !IsWindowVisible(h) || IsIconic(h) ||
+                    GetWindow(h, GW_OWNER) || !GetWindowTextLength(h) ||
+                    (GetWindowLong(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW))
+                    return TRUE;
+                GUID id{};
+                RECT r{}, clip{};
+                auto m = v.monitor.rcWork;
+                if (!GetWindowRect(h, &r) || !IntersectRect(&clip, &m, &r) ||
+                    FAILED(v.shell.api->GetWindowDesktopId(h, &id)))
+                    return TRUE;
+                auto a = std::make_unique<Item>();
+                a->hwnd = h;
+                if (FAILED(DwmRegisterThumbnail(v.w, h, &a->thumb)))
+                    return TRUE;
+                a->from = {float(clip.left - m.left) / v.W, float(clip.top - m.top) / v.H,
+                           float(clip.right - clip.left) / v.W, float(clip.bottom - clip.top) / v.H};
+                SIZE native{r.right - r.left, r.bottom - r.top};
+                DwmQueryThumbnailSourceSize(a->thumb, &native);
+                auto relX = [&](LONG x) { return MulDiv(x - r.left, native.cx, r.right - r.left); };
+                auto relY = [&](LONG y) { return MulDiv(y - r.top, native.cy, r.bottom - r.top); };
+                RECT crop{relX(clip.left), relY(clip.top), relX(clip.right), relY(clip.bottom)};
+                v.mini.push_back({std::move(a), id, crop});
+                return TRUE;
+            },
+            (LPARAM)this);
+        // EnumWindows returns the top window first. DWM puts the last registration on top.
+        for (auto it = mini.rbegin(); it != mini.rend(); ++it)
+            it->q->raise(w);
+        for (auto &path : shell.walls) {
+            gpu.picture(path, 440);
+            if (option(L"General", L"FullSlide", 0))
+                gpu.picture(path, gpu.width);
+        }
+    }
+    wstring filter;
+    int selected = 0, gesture = 0, startIndex = 0, desktopGoal = -1;
+    float W = 0, H = 0, k = 1, startProgress = 0;
+    Spring progress, slide, reflow;
+    int previousMaterial = -1;
+    bool prepared = false;
+    bool visible = false, alt = false, dragging = false, queued = false;
+    HWND activate{};
+    Clock::time_point last;
+    MONITORINFO monitor{sizeof monitor};
+    Box wallpaperArea() const {
+        auto r = monitor.rcMonitor, m = monitor.rcWork;
+        return {float(r.left - m.left), float(r.top - m.top), float(r.right - r.left),
+                float(r.bottom - r.top)};
+    }
+    void queue() { queued = true; }
+    // Re-read geometry at the start of each transition. The warm cache can predate a move or resize.
+    void refreshSources() {
+        auto m = monitor.rcWork;
+        HRGN freeArea = CreateRectRgn(m.left, m.top, m.right, m.bottom);
+        std::vector<Item *> stack;
+        for (auto &item : items)
+            item->concealed = true;
+        for (HWND h = GetTopWindow(nullptr); h; h = GetWindow(h, GW_HWNDNEXT)) {
+            auto it = std::find_if(items.begin(), items.end(), [&](auto &q) { return q->hwnd == h; });
+            if (it == items.end())
+                continue;
+            auto &a = **it;
+            RECT r{};
+            a.concealed = IsIconic(h) || !GetWindowRect(h, &r) || !RectInRegion(freeArea, &r);
+            if (a.concealed)
+                continue;
+            SIZE size{r.right - r.left, r.bottom - r.top};
+            if (a.thumb)
+                DwmQueryThumbnailSourceSize(a.thumb, &size);
+            if (size.cx > 0 && size.cy > 0)
+                a.ratio = float(size.cx) / size.cy;
+            a.from = {float(r.left - m.left), float(r.top - m.top), float(r.right - r.left),
+                      float(r.bottom - r.top)};
+            stack.push_back(&a);
+            if (!(GetWindowLong(h, GWL_EXSTYLE) & WS_EX_LAYERED)) {
+                HRGN covered = CreateRectRgnIndirect(&r);
+                CombineRgn(freeArea, freeArea, covered, RGN_DIFF);
+                DeleteObject(covered);
+            }
+        }
+        DeleteObject(freeArea);
+        // DWM draws later thumbnail registrations above earlier ones.
+        for (auto i = stack.rbegin(); i != stack.rend(); ++i)
+            (*i)->raise(w);
+    }
+    int moving = -1, dropDesk = -1;
+    float downX = 0, downY = 0, dragX = 0, dragY = 0;
+    Box grip{};
+    void drag(int index, float x, float y, int desk) {
+        if (index < 0 || index >= int(shown.size()))
+            return;
+        if (moving < 0) {
+            if (std::hypot(x - downX, y - downY) < 5 * k)
+                return;
+            moving = index;
+            selected = index;
+            grip = shown[index]->content;
+            shown[index]->raise(w);
+        }
+        dragX = x - downX;
+        dragY = y - downY;
+        dropDesk = desk;
+        queue();
+    }
+    void finishDrag(int target) {
+        int index = moving;
+        moving = dropDesk = -1;
+        if (index < 0 || index >= int(shown.size()))
+            return;
+        auto source = shown[index];
+        if (target >= 0 && target < int(shown.size()) && target != index) {
+            auto a = std::find_if(items.begin(), items.end(), [&](auto &q) { return q.get() == source; });
+            auto b =
+                std::find_if(items.begin(), items.end(), [&](auto &q) { return q.get() == shown[target]; });
+            if (a < b)
+                std::rotate(a, a + 1, b + 1);
+            else
+                std::rotate(b, a, a + 1);
+        }
+        layout(true);
+        auto it = std::find(shown.begin(), shown.end(), source);
+        if (it != shown.end())
+            selected = int(it - shown.begin());
+        queue();
+    }
+    bool remoteOnly = false;
+    void enumerate(bool remote = false) {
+        remoteOnly = remote;
+        items.clear();
+        shown.clear();
+        EnumWindows(
+            [](HWND h, LPARAM l) -> BOOL {
+                auto &v = *(Overview *)l;
+                DWORD pid = 0;
+                GetWindowThreadProcessId(h, &pid);
+                if (pid == GetCurrentProcessId() || !IsWindowVisible(h) || h == GetShellWindow() ||
+                    !GetWindowTextLength(h))
+                    return TRUE;
+                LONG ex = GetWindowLong(h, GWL_EXSTYLE);
+                if (!(ex & WS_EX_APPWINDOW) &&
+                    ((ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) || GetWindow(h, GW_OWNER)))
+                    return TRUE;
+                DWORD cloak = 0;
+                DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloak, sizeof cloak);
+                GUID desktop{};
+                if (v.remoteOnly) {
+                    if (!(cloak & DWM_CLOAKED_SHELL) || (cloak & DWM_CLOAKED_APP) ||
+                        FAILED(v.shell.api->GetWindowDesktopId(h, &desktop)) || desktop == GUID_NULL ||
+                        desktop == v.shell.ids[v.shell.current] ||
+                        std::find(v.shell.ids.begin(), v.shell.ids.end(), desktop) == v.shell.ids.end())
+                        return TRUE;
+                } else if (cloak)
+                    return TRUE;
+                // Cloaking excludes other desktops while retaining pinned windows.
+                RECT r{};
+                if (!GetWindowRect(h, &r))
+                    return TRUE;
+                auto q = std::make_unique<Item>();
+                q->hwnd = h;
+                wchar_t buf[1024]{};
+                GetWindowText(h, buf, 1024);
+                q->name = buf;
+                q->desktop = desktop;
+                if (desktop != GUID_NULL)
+                    q->name = v.shell.names[std::find(v.shell.ids.begin(), v.shell.ids.end(), desktop) -
+                                            v.shell.ids.begin()] +
+                              L"  ·  " + q->name;
+                HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                if (ph) {
+                    DWORD z = 1024;
+                    if (QueryFullProcessImageName(ph, 0, buf, &z)) {
+                        q->app = buf;
+                        q->app.erase(0, q->app.rfind(L'\\') + 1);
+                    }
+                    CloseHandle(ph);
+                }
+                SIZE sz{r.right - r.left, r.bottom - r.top};
+                if (SUCCEEDED(DwmRegisterThumbnail(v.w, h, &q->thumb)))
+                    DwmQueryThumbnailSourceSize(q->thumb, &sz);
+                q->ratio = std::clamp(float(sz.cx) / std::max(1L, sz.cy), .1f, 10.f);
+                auto m = v.monitor.rcWork;
+                q->from = {float(r.left - m.left), float(r.top - m.top), float(sz.cx), float(sz.cy)};
+                if (IsIconic(h) || !IntersectRect(&r, &m, &r))
+                    q->from = {v.W * .5f, v.H, 2 * q->ratio, 2};
+                q->icon = v.gpu.appIcon(h, q->app.empty() ? nullptr : buf);
+                v.items.push_back(std::move(q));
+                return TRUE;
+            },
+            (LPARAM)this);
+        if (style.sort)
+            std::stable_sort(items.begin(), items.end(), [&](auto &a, auto &b) {
+                return style.sort == 1 ? a->app < b->app : a->name < b->name;
+            });
+    }
+    POINT selectionPointer{};
+    bool keySelection = false;
+    void keyboardOwnsSelection() {
+        GetCursorPos(&selectionPointer);
+        keySelection = true;
+    }
+    bool pointerMoved(POINT point) {
+        if (!keySelection)
+            return true;
+        if (std::hypot(double(point.x - selectionPointer.x), double(point.y - selectionPointer.y)) < 4 * k)
+            return false;
+        keySelection = false;
+        return true;
+    }
+    HWND chosen() const {
+        return selected >= 0 && selected < int(shown.size()) ? shown[selected]->hwnd : nullptr;
+    }
+    void restoreSelection(HWND keep, int fallback) {
+        selected = std::clamp(fallback, 0, std::max(0, int(shown.size()) - 1));
+        if (keep)
+            for (int i = 0; i < int(shown.size()); ++i)
+                if (shown[i]->hwnd == keep) {
+                    selected = i;
+                    break;
+                }
+    }
+    void layout(bool animate) {
+        auto keep = chosen();
+        shown.clear();
+        selected = 0;
+        auto search = lower(filter);
+        for (auto &q : items) {
+            if (lower(q->name + L" " + q->app).find(search) != wstring::npos)
+                shown.push_back(q.get());
+            else if (q->thumb) {
+                DWM_THUMBNAIL_PROPERTIES props{DWM_TNP_VISIBLE};
+                DwmUpdateThumbnailProperties(q->thumb, &props);
+            }
+        }
+        int n = int(shown.size());
+        if (!n)
+            return;
+        restoreSelection(keep, 0);
+        float reserved = style.previews() ? 166.f : 86.f;
+        float gap = style.gap * k, top = (style.showBar() && !style.bar ? reserved : 42) * k,
+              bottom = (style.showBar() && style.bar ? reserved : 44) * k;
+        float h = H - top - bottom, margin = std::min(W * .07f, 1.7f * gap), width = W - 2 * margin;
+        int cols = std::clamp(int(std::round(sqrt(n * width / h / 1.55f))), 1, n);
+        if (style.layout == 0 || style.layout == 4) {
+            double best = -1;
+            for (int r = 1; r <= std::min(n, 32); r++) {
+                float height = h / r;
+                float cap = height - std::min(gap, height * .24f) -
+                            (style.titles ? std::min(36 * k, height * .24f) : 0);
+                double score = 0;
+                for (int j = 0; j < r; j++) {
+                    int begin = n * j / r, end = n * (j + 1) / r;
+                    float sum = 0;
+                    for (int i = begin; i < end; i++)
+                        sum += shown[i]->ratio;
+                    float rh = std::min(cap, (width - std::min(gap * (end - begin), width * .24f)) / sum);
+                    score += rh * rh * sum;
+                }
+                if (score > best) {
+                    best = score;
+                    cols = (n + r - 1) / r;
+                }
+            }
+        }
+        if (style.layout == 1)
+            cols = n;
+        if (style.layout == 2)
+            cols = 1;
+        int rows = (n + cols - 1) / cols;
+        float ch = h / rows, cw = width / cols;
+        float header = style.titles ? std::min(36 * k, ch * .24f) : 0;
+        float gx = std::min(gap, cw * .24f), gy = std::min(gap, ch * .24f);
+        std::vector<float> levels(cols, top);
+        for (int row = 0; row < rows; row++) {
+            int first = row * n / rows, count = (row + 1) * n / rows - first;
+            float sum = 0;
+            for (int j = 0; j < count; j++)
+                sum += shown[first + j]->ratio;
+            float rowHeight = std::min(ch - gy - header, (width - count * gx) / sum);
+            bool flex = style.layout == 0 || style.layout == 4;
+            float x = margin + (width - (flex ? rowHeight * sum + count * gx : count * cw)) * .5f;
+            for (int j = 0; j < count; j++) {
+                auto &a = *shown[first + j];
+                float rh = flex ? rowHeight : std::min((cw - gx) / a.ratio, ch - header - gy);
+                float rw = rh * a.ratio, cell = flex ? rw + gx : cw;
+                float y = top + row * ch + (ch - rh - header) * .5f;
+                if ((!style.cards || style.layout == 4) && flex && n > 1) {
+                    float size = .84f + .15f * float((first + j + 2) % 3) / 2;
+                    rw *= size;
+                    rh *= size;
+                    y += ((j + row) % 2 ? .85f : .15f) * (ch - gy - header - rh);
+                }
+                a.prior = a.content;
+                a.to = {x + (cell - rw) / 2, y + (style.above() ? header : 0), rw, rh};
+                if (style.layout == 3) {
+                    int c = int(std::min_element(levels.begin(), levels.end()) - levels.begin());
+                    a.to.x = margin + c * cw + (cw - rw) / 2;
+                    a.to.y = levels[c] + gy / 2 + (style.above() ? header : 0);
+                    levels[c] += rh + gy + header;
+                }
+                if (!a.prior.w)
+                    a.prior = a.to;
+                x += cell;
+            }
+        }
+        if (style.layout == 3) {
+            float scale = std::min(1.f, h / (*std::max_element(levels.begin(), levels.end()) - top));
+            for (auto p : shown) {
+                p->to.y = top + (p->to.y - top) * scale;
+                p->to.x += p->to.w * (1 - scale) / 2;
+                p->to.w *= scale;
+                p->to.h *= scale;
+            }
+        }
+        reflow = {animate ? 0.f : 1.f, 0, 1};
+    }
+    void warm() {
+        if (visible)
+            return;
+        POINT pt;
+        GetCursorPos(&pt);
+        GetMonitorInfo(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &monitor);
+        auto r = monitor.rcWork;
+        W = float(r.right - r.left);
+        H = float(r.bottom - r.top);
+        SetWindowPos(w, HWND_TOPMOST, r.left, r.top, int(W), int(H), SWP_NOACTIVATE);
+        k = GetDpiForWindow(w) / 96.f;
+        if (gpu.width != UINT(W) || gpu.height != UINT(H) || gpu.dpi != k) {
+            focus.reset();
+            gpu = {};
+            gpu.init(w, UINT(W), UINT(H), k);
+        }
+        style.load(false);
+        style.sort = 0;
+        shell.sync();
+        enumerate();
+        miniatures();
+        if (style.material == 7 && shell.current >= 0)
+            gpu.picture(shell.walls[shell.current], gpu.width);
+        if (!focus.window && !layerFailed) {
+            try {
+                focus.init(w, gpu);
+            } catch (...) {
+                focus.reset();
+                layerFailed = true;
+            }
+        }
+        prepared = true;
+    }
+    bool opening = false;
+    float enterTime = 0;
+    bool closing = false, externalExit = false;
+    float exitDuration = 0, exitTime = 0, exitStart = 1;
+    GUID exitDesktop{};
+    void interruptExit() {
+        if (closing)
+            focus.conceal();
+        closing = externalExit = false;
+        exitDesktop = {};
+    }
+    void open(bool a, bool manual = false) {
+        keyboardOwnsSelection();
+        pending = nullptr;
+        KillTimer(w, 47);
+        interruptExit();
+        if (switching) {
+            desktopGoal = -1;
+            hide();
+        }
+        if (visible && alt == a) {
+            progress.target = 1;
+            activate = nullptr;
+            queue();
+            return;
+        }
+        alt = a;
+        style.load(a);
+        filter.clear();
+        activate = nullptr;
+        desktopGoal = -1;
+        slide = {};
+        POINT pt;
+        GetCursorPos(&pt);
+        GetMonitorInfo(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &monitor);
+        auto r = monitor.rcWork;
+        W = float(r.right - r.left);
+        H = float(r.bottom - r.top);
+        SetWindowPos(w, HWND_TOPMOST, r.left, r.top, int(W), int(H), SWP_NOACTIVATE);
+        k = GetDpiForWindow(w) / 96.f;
+        if (gpu.width != UINT(W) || gpu.height != UINT(H) || gpu.dpi != k) {
+            focus.reset();
+            gpu = {};
+            gpu.init(w, UINT(W), UINT(H), k);
+        }
+        int cachedDesktop = shell.current;
+        auto cachedIds = shell.ids;
+        shell.sync();
+        if (!prepared || cachedDesktop != shell.current || cachedIds != shell.ids) {
+            enumerate();
+            mini.clear();
+        } else {
+            std::erase_if(items, [](auto &a) { return !IsWindow(a->hwnd) || !IsWindowVisible(a->hwnd); });
+            if (style.sort)
+                std::stable_sort(items.begin(), items.end(), [&](auto &a, auto &b) {
+                    return style.sort == 1 ? a->app < b->app : a->name < b->name;
+                });
+        }
+        if (style.previews() && mini.empty())
+            miniatures();
+        else if (!style.previews())
+            mini.clear();
+        wchar_t path[MAX_PATH]{};
+        GetPrivateProfileString(a ? L"Alt" : L"Win", L"Picture", L"", path, MAX_PATH, ini.c_str());
+        imagePath = path;
+        prepared = false;
+        moving = dropDesk = -1;
+        if (style.origin)
+            refreshSources();
+        layout(false);
+        auto foreground = GetForegroundWindow();
+        restoreSelection(foreground, 0);
+        if (a && !manual && chosen() == foreground)
+            next(1);
+        // Assign exposed windows to nearby slots in Overview. Preserve Alt+Tab cycle order.
+        if (style.origin && !alt && !style.sort && shown.size() > 1) {
+            auto current = shown[selected];
+            std::vector<bool> taken(shown.size());
+            std::vector<Item *> slots(shown.size());
+            for (auto item : shown)
+                if (!item->concealed) {
+                    float best = 1e9f;
+                    size_t dest = 0;
+                    for (size_t j = 0; j < shown.size(); j++)
+                        if (!taken[j]) {
+                            auto box = shown[j]->to;
+                            float dx = (item->from.x + item->from.w * .5f - box.x - box.w * .5f) / W;
+                            float dy = (item->from.y + item->from.h * .5f - box.y - box.h * .5f) / H;
+                            float cost = dx * dx + dy * dy;
+                            for (size_t t = 0; t < slots.size(); t++)
+                                if (taken[t]) {
+                                    float sep = std::hypot((shown[t]->to.x - box.x) / W,
+                                                           (shown[t]->to.y - box.y) / H);
+                                    cost += .06f * std::max(0.f, 1 - sep * 3);
+                                }
+                            if (cost < best) {
+                                dest = j;
+                                best = cost;
+                            }
+                        }
+                    slots[dest] = item;
+                    taken[dest] = true;
+                }
+            size_t pos = 0;
+            for (auto item : shown)
+                if (item->concealed) {
+                    while (slots[pos])
+                        ++pos;
+                    slots[pos] = item;
+                }
+            for (size_t i = 0; i < slots.size(); i++) {
+                auto it = std::find_if(items.begin() + i, items.end(),
+                                       [&](auto &q) { return q.get() == slots[i]; });
+                if (it != items.end())
+                    std::iter_swap(items.begin() + i, it);
+            }
+            layout(false);
+            selected = int(std::find(shown.begin(), shown.end(), current) - shown.begin());
+        }
+        progress = {0, 0, 1};
+        opening = !manual;
+        enterTime = 0;
+        visible = true;
+        last = Clock::now();
+        queue();
+        SetTimer(w, 42, 750, nullptr);
+    }
+    void close(bool commit, bool taskbar = false) {
+        if (closing && !taskbar)
+            return;
+        if (returning) {
+            hide();
+            return;
+        }
+        if (!visible)
+            return;
+        if (switching) {
+            desktopGoal = -1;
+            hide();
+            return;
+        }
+        if (quickActive) {
+            finishQuick(commit);
+            return;
+        }
+        moving = dropDesk = -1;
+        activate = commit && !shown.empty() ? shown[selected]->hwnd : nullptr;
+        opening = false;
+        closing = true;
+        externalExit = taskbar;
+        if (taskbar)
+            exitDesktop = {};
+        exitTime = 0;
+        exitStart = std::clamp(progress.p, 0.f, 1.f);
+        exitDuration = style.speed <= 0
+                           ? 0.f
+                           : std::clamp((taskbar ? .155f : .255f) * 28.f / style.speed, .14f, .38f) *
+                                 std::max(.4f, exitStart);
+        last = Clock::now();
+        progress.v = 0;
+        progress.target = 0;
+        if (activate && exitDuration && exitStart > .6f) {
+            auto q = shown[selected];
+            RECT r{};
+            if (IsIconic(activate)) {
+                WINDOWPLACEMENT placement{sizeof placement};
+                if (GetWindowPlacement(activate, &placement)) {
+                    r = placement.rcNormalPosition;
+                    OffsetRect(&r, monitor.rcWork.left - monitor.rcMonitor.left,
+                               monitor.rcWork.top - monitor.rcMonitor.top);
+                    if (placement.flags & WPF_RESTORETOMAXIMIZED)
+                        r = monitor.rcWork;
+                }
+            } else
+                GetWindowRect(activate, &r);
+            RECT clipped{};
+            if (IntersectRect(&clipped, &r, &monitor.rcWork)) {
+                q->from = {float(r.left - monitor.rcWork.left), float(r.top - monitor.rcWork.top),
+                           float(r.right - r.left), float(r.bottom - r.top)};
+                q->concealed = false;
+                q->raise(w);
+            }
+        }
+        dragging = false;
+        gesture = 0;
+        queue();
+    }
+    GUID requested{};
+    HRESULT lastSwitch = S_OK;
+    int verifyAttempts = 0;
+    bool verifying = false, verifyExpired = false;
+    ULONGLONG verifyUntil = 0;
+    GUID switchFrom{};
+    DWORD switchInput{};
+    bool retried = false;
+    ULONGLONG retryAt = 0;
+    void requestDesktop(GUID id) {
+        KillTimer(w, 47);
+        pending = nullptr;
+        switchFrom = shell.current >= 0 ? shell.ids[shell.current] : GUID_NULL;
+        LASTINPUTINFO info{sizeof info};
+        GetLastInputInfo(&info);
+        switchInput = info.dwTime;
+        retried = false;
+        retryAt = GetTickCount64() + 350;
+        afterDesktop = nullptr;
+        KillTimer(w, 46);
+        verifying = verifyExpired = false;
+        requested = id;
+        prepared = false;
+        verifyAttempts = 0;
+        lastSwitch = shell.selectDesktop(id);
+        verifying = true;
+        verifyUntil = GetTickCount64() + 2400;
+        SetTimer(w, 46, 80, nullptr);
+    }
+    void checkDesktop() {
+        if (!verifying)
+            return;
+        // Read just the current GUID. A poll must never rebuild the live gesture's desktop list.
+        com_ptr<Space> space;
+        GUID current{};
+        if (shell.m && SUCCEEDED(shell.m->Current(space.put())) && space && SUCCEEDED(space->Id(&current)) &&
+            current == requested) {
+            KillTimer(w, 46);
+            verifying = false;
+            if (!visible)
+                shell.sync();
+            lastSwitch = S_OK;
+            if (afterDesktop && !visible) {
+                DWORD pid{};
+                GetWindowThreadProcessId(afterDesktop, &pid);
+                if (pid == afterPid) {
+                    pending = afterDesktop;
+                    focusPid = pid;
+                    attempts = 0;
+                    LASTINPUTINFO info{sizeof info};
+                    GetLastInputInfo(&info);
+                    focusTime = info.dwTime;
+                    retryFocus();
+                }
+            }
+            afterDesktop = nullptr;
+            if (!visible)
+                SetTimer(w, 44, 30, nullptr);
+        } else if (!retried && !visible && GetTickCount64() >= retryAt && GetTickCount64() < verifyUntil) {
+            retried = true;
+            LASTINPUTINFO info{sizeof info};
+            // Retry the same GUID once only if Explorer still shows the source.
+            // Never override a new desktop choice or newer user input.
+            DesktopShell fresh;
+            if (SUCCEEDED(fresh.connect()) && SUCCEEDED(fresh.sync()) &&
+                fresh.ids[fresh.current] == switchFrom && switchFrom != requested &&
+                std::find(fresh.ids.begin(), fresh.ids.end(), requested) != fresh.ids.end() &&
+                GetLastInputInfo(&info) && info.dwTime == switchInput && !visible) {
+                shell = std::move(fresh);
+                lastSwitch = shell.selectDesktop(requested);
+            }
+        } else if (++verifyAttempts && GetTickCount64() >= verifyUntil) {
+            verifying = false;
+            verifyExpired = true;
+            afterDesktop = nullptr;
+            KillTimer(w, 46);
+            if (SUCCEEDED(lastSwitch))
+                lastSwitch = E_FAIL;
+        }
+    }
+    void clickDesktop(GUID id) {
+        activate = nullptr;
+        desktopGoal = -1;
+        if (!switching && visible) {
+            exitDesktop = id;
+            close(false);
+            return;
+        }
+        hide();
+        requestDesktop(id);
+    }
+    HWND pending{};
+    DWORD focusTime{}, focusPid{};
+    int attempts{};
+    void retryFocus() {
+        LASTINPUTINFO info{sizeof info};
+        GetLastInputInfo(&info);
+        DWORD pid{};
+        GetWindowThreadProcessId(pending, &pid);
+        HWND current = GetForegroundWindow();
+        if (!pending || visible || pid != focusPid || !IsWindowVisible(pending) || attempts++ >= 7 ||
+            (current == pending && !IsIconic(pending) && attempts >= 5) ||
+            (attempts > 1 && info.dwTime != focusTime)) {
+            pending = nullptr;
+            KillTimer(w, 47);
+            return;
+        }
+        if (IsIconic(pending))
+            ShowWindowAsync(pending, SW_RESTORE);
+        if (current != pending) {
+            BOOL accepted = SetForegroundWindow(pending);
+            if (attempts == 2 && !accepted && !IsHungAppWindow(pending)) {
+                // Only called for an explicit user switch, never while browsing.
+                using SwitchWindow = void(WINAPI *)(HWND, BOOL);
+                static auto fn = reinterpret_cast<SwitchWindow>(
+                    GetProcAddress(GetModuleHandle(L"user32.dll"), "SwitchToThisWindow"));
+                if (fn)
+                    fn(pending, FALSE);
+            }
+        }
+        SetTimer(w, 47, 42, nullptr);
+    }
+    void hide() {
+        GUID destination = exitDesktop;
+        interruptExit();
+        focus.conceal();
+        if (previousMaterial != 0)
+            backdrop(w, 0);
+        previousMaterial = 0;
+        if (activate && IsWindow(activate)) {
+            HWND popup = GetLastActivePopup(activate);
+            if (!IsWindowEnabled(activate) && popup && IsWindowVisible(popup))
+                activate = popup;
+            if (IsIconic(activate))
+                ShowWindowAsync(activate, SW_RESTORE);
+            SetForegroundWindow(activate);
+        }
+        ShowWindow(w, SW_HIDE);
+        returning = false;
+        stopRepeat();
+        cancelHover();
+        snapQuick = false;
+        KillTimer(w, 81);
+        quickActive = false;
+        prepared = false;
+        queued = false;
+        KillTimer(w, 42);
+        visible = false;
+        switching = false;
+        moving = dropDesk = -1;
+        dragging = false;
+        gesture = 0;
+        SetTimer(w, 44, 260, nullptr);
+        // Retain the compositor's thumbnail registrations until the hidden state has committed.
+        shown.clear();
+        tabs.clear();
+        if (desktopGoal >= 0 && desktopGoal < int(tabIds.size())) {
+            activate = nullptr;
+            requestDesktop(tabIds[desktopGoal]);
+        }
+        desktopGoal = -1;
+        if (destination != GUID_NULL)
+            requestDesktop(destination);
+        if (activate && IsWindow(activate)) {
+            pending = activate;
+            GetWindowThreadProcessId(pending, &focusPid);
+
+            attempts = 0;
+            LASTINPUTINFO info{sizeof info};
+            GetLastInputInfo(&info);
+            focusTime = info.dwTime;
+            retryFocus();
+        }
+        activate = nullptr;
+    }
+    void next(int d) {
+        keyboardOwnsSelection();
+        if (quickActive) {
+            quickMove(d);
+            return;
+        }
+        if (shown.empty())
+            return;
+        selected = (selected + int(shown.size()) + d) % int(shown.size());
+        queue();
+    }
+    void arrow(int key) {
+        keyboardOwnsSelection();
+        bool horizontal = key == VK_LEFT || key == VK_RIGHT;
+        int sign = (key == VK_LEFT || key == VK_UP) ? -1 : 1;
+        if (quickActive) {
+            quickMove(sign);
+            return;
+        }
+        if (!chosen())
+            return;
+        // Navigate by final card centers so intermediate animation frames never
+        // change the destination. Prefer the closest row/column in the requested direction.
+        auto src = shown[selected]->to;
+        float best = 1e30f;
+        int target = selected;
+        for (int i = 0; i < int(shown.size()); i++) {
+            auto dst = shown[i]->to;
+            float x = dst.x - src.x + (dst.w - src.w) * .5f, y = dst.y - src.y + (dst.h - src.h) * .5f;
+            float along = sign * (horizontal ? x : y), across = std::abs(horizontal ? y : x);
+            if (along < .5f * (horizontal ? std::min(src.w, dst.w) : std::min(src.h, dst.h)))
+                continue;
+            float score = along + across * 2.5f;
+            if (score < best) {
+                best = score;
+                target = i;
+            }
+        }
+        selected = target;
+        queue();
+    }
+    bool switching = false, fullSlide = false;
+    int slideOverride = -1, deskPick = 0;
+    float projected(float delta, float speed) const {
+        float projectedDelta = delta + std::clamp(speed, -4.f, 4.f) * .10f;
+        if (std::abs(delta) < .065f || projectedDelta * delta <= 0)
+            return 0;
+        return std::clamp(std::round(projectedDelta), -float(shell.current),
+                          float(shell.ids.size() - 1 - shell.current));
+    }
+    void four(float delta, float velocity, bool end) {
+        if (!switching) {
+            if (end || visible)
+                return;
+            if (!prepared)
+                warm();
+            if (FAILED(shell.sync()) || shell.current < 0 || shell.spaces.size() < 2)
+                return;
+            fullSlide = slideOverride < 0 ? option(L"General", L"FullSlide", 0) != 0 : slideOverride != 0;
+            if (mini.empty())
+                miniatures();
+            backdrop(w, 0);
+            previousMaterial = 0;
+            readFluent();
+            switching = visible = true;
+            desktopGoal = -1;
+            activate = nullptr;
+            slide = {};
+            deskPick = shell.current;
+            progress = {0, 0, 1};
+            last = Clock::now();
+            prepared = false;
+            filter.clear();
+            tabs.clear();
+            tabIds = shell.ids;
+        }
+        if (!fullSlide) {
+            if (!end) {
+                deskPick = detent(shell.current - delta, deskPick, int(tabIds.size()));
+                float target = float(deskPick - shell.current);
+                if (slide.target != target) {
+                    slide.target = target;
+                    slide.v = 0;
+                    last = Clock::now();
+                }
+                progress = {1, 0, 1};
+                desktopGoal = -1;
+            } else {
+                desktopGoal = deskPick == shell.current ? -1 : deskPick;
+                progress.target = 0;
+                last = Clock::now();
+            }
+            dragging = !end;
+            gesture = end ? 0 : 4;
+            queue();
+            return;
+        }
+        dragging = true;
+        gesture = 4;
+        float d = std::clamp(delta, -float(shell.current), float(shell.ids.size() - 1 - shell.current));
+        slide.p = d;
+        slide.v = 0;
+        progress.p = 1.f;
+        if (end) {
+            slide.target = projected(d, velocity);
+            desktopGoal = slide.target == 0 ? -1 : shell.current + int(slide.target);
+            slide.v = std::clamp(velocity, -4.f, 4.f);
+            if ((slide.target - d) * slide.v <= 0)
+                slide.v = 0;
+            progress.target = fullSlide ? 1.f : 0.f;
+            progress.v = 0;
+            dragging = false;
+            gesture = 0;
+            last = Clock::now();
+        }
+        queue();
+    }
+    // Source and destination clipping must advance together as the seam crosses each window.
+    bool drawDesktopWindow(Mini &m, Box page, float opacity) {
+        auto r = m.q->from;
+        Box z{page.x + page.w * r.x, page.y + page.h * r.y, page.w * r.w, page.h * r.h};
+        RECT dst = z.pixels(), clipped{}, bounds{0, 0, LONG(W), LONG(H)};
+        bool visibleNow = opacity > .005f && IntersectRect(&clipped, &bounds, &dst);
+        if (!visibleNow && !m.onScreen)
+            return false;
+        DWM_THUMBNAIL_PROPERTIES props{};
+        props.dwFlags = DWM_TNP_VISIBLE;
+        props.fVisible = visibleNow;
+        if (visibleNow) {
+            props.dwFlags |= DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY;
+            props.rcDestination = clipped;
+            props.opacity = BYTE(opacity * 255);
+            auto src = m.crop;
+            auto x = [&](LONG v) {
+                return src.left + MulDiv(v - dst.left, src.right - src.left, dst.right - dst.left);
+            };
+            auto y = [&](LONG v) {
+                return src.top + MulDiv(v - dst.top, src.bottom - src.top, dst.bottom - dst.top);
+            };
+            props.rcSource = {x(clipped.left), y(clipped.top), x(clipped.right), y(clipped.bottom)};
+        }
+        m.onScreen = visibleNow;
+        return SUCCEEDED(DwmUpdateThumbnailProperties(m.q->thumb, &props)) && visibleNow;
+    }
+    void renderSwitch(float dt) {
+        bool settling = !dragging;
+        if (!fullSlide) {
+            bool sliding = slide.step(dt, 62, 1.f);
+            if (std::abs(slide.p - slide.target) < .007f) {
+                slide.p = slide.target;
+                slide.v = 0;
+                sliding = false;
+            }
+            if (sliding)
+                queue();
+            else if (settling) {
+                progress.step(dt, 50, 1.f);
+                if (progress.p < .035f) {
+                    hide();
+                    return;
+                }
+                queue();
+            }
+        } else if (settling) {
+            bool active = slide.step(dt, 32, 1.f);
+            if (fullSlide || std::abs(slide.p - slide.target) < .07f)
+                active |= progress.step(dt, 38, 1.f);
+            if (!active || (!fullSlide && progress.p < .025f) ||
+                (fullSlide && std::abs(slide.p - slide.target) * W < .85f)) {
+                hide();
+                return;
+            }
+            queue();
+        }
+        auto &g = gpu;
+        g.ctx->BeginDraw();
+        g.ctx->Clear(ColorF(0u, 0));
+        tabs.clear();
+        int count = int(shell.ids.size());
+        float cursor = std::clamp(float(shell.current) + slide.p, 0.f, float(count - 1));
+        if (fullSlide) {
+            g.ctx->Clear(ColorF(0x11151du, 1.f));
+            for (int i = 0; i < count; i++) {
+                float x = std::round((i - cursor) * W);
+                Box page{x, 0, W, H};
+                if (std::abs(x) < W)
+                    g.cover(g.picture(shell.walls[i], g.width), page, 1);
+                for (auto &m : mini)
+                    if (m.id == shell.ids[i])
+                        drawDesktopWindow(m, page, 1);
+            }
+        } else {
+            float alpha = std::clamp(progress.p, 0.f, 1.f);
+            int cols = std::min(count, std::max(1, int(W * .9f / (104 * k))));
+            int rows = (count + cols - 1) / cols;
+            float cell = std::min(222 * k, W * .9f / cols);
+            float h = std::min(cell * H / W * .85f, std::max(12 * k, H * .78f / rows - 42 * k));
+            float pitch = h + 56 * k, top = H - std::max(16 * k, H * .032f) - pitch * rows;
+            float left = (W - cell * cols) * .5f;
+            g.box({left - 8 * k, top - 10 * k, cell * cols + 16 * k, pitch * rows + 13 * k}, 12 * k,
+                  quickLight ? 0xf3f3f3 : 0x2c2c2c, .99f * alpha);
+            for (int i = 0; i < count; i++) {
+                float rowLeft = (W - std::min(cols, count - (i / cols) * cols) * cell) * .5f;
+                Box pic{rowLeft + (i % cols) * cell + 13 * k, top + (i / cols) * pitch + 8 * k, cell - 26 * k,
+                        h};
+                tabs.push_back({pic.x - 8 * k, pic.y - 8 * k, pic.w + 16 * k, h + 46 * k});
+                g.box(tabs.back(), 8 * k, 0xffffff, (quickLight ? .7f : .055f) * alpha);
+                g.box(pic, 5 * k, 0x3c404a, alpha);
+                g.cover(g.picture(shell.walls[i], 440), pic, alpha);
+                for (auto &m : mini)
+                    if (m.id == shell.ids[i])
+                        drawDesktopWindow(m, pic, alpha);
+                UINT ink = quickLight ? 0x181818 : 0xffffff;
+                if (!xamlCaption(focus.motion, shell.names[i].c_str(), pic.x / k, (pic.y + h) / k + 8,
+                                 pic.w / k, ink, -alpha))
+                    g.label(shell.names[i], {pic.x, pic.y + h, pic.w, 36 * k}, alpha, true, ink);
+            }
+            int from = int(cursor), to = std::min(count - 1, from + 1);
+            focusFrame(mix(tabs[from], tabs[to], cursor - from), alpha, tabs[deskPick], 190);
+            auto pick = tabs[deskPick];
+            g.box({pick.x + pick.w * .5f - 12 * k, pick.y + pick.h - 5 * k, 24 * k, 3 * k}, 1.5f * k,
+                  quickAccent, alpha);
+        }
+        g.finish();
+        if (!IsWindowVisible(w))
+            ShowWindow(w, SW_SHOWNOACTIVATE);
+        if (!fullSlide)
+            focus.reveal();
+    }
+#include "quick.hpp"
+#include "return.hpp"
+    void takeoverGesture() {
+        if (switching && !dragging)
+            hide();
+    }
+    void touch(int a, float delta, float velocity, bool end) {
+        if (!end)
+            takeoverGesture();
+        if (a == 3) {
+            quick(delta, end);
+            return;
+        }
+        if (a == 4) {
+            four(delta, velocity, end);
+            return;
+        }
+        if (switching || moving >= 0)
+            return;
+        if (!dragging) {
+            if (end || (!visible && a == 1 && delta < 0))
+                return;
+            interruptExit();
+            if (!visible)
+                open(false, true);
+            activate = nullptr;
+            desktopGoal = -1;
+            dragging = true;
+            gesture = a;
+            opening = false;
+            startProgress = progress.p;
+            startIndex = selected;
+        }
+        if (a != gesture)
+            return;
+        float v = std::clamp(velocity, -5.f, 5.f);
+        if (a == 1) {
+            float position = VerticalMotion::direct(startProgress, delta);
+            if (!end && position == progress.p && IsWindowVisible(w))
+                return;
+            progress.p = position;
+            progress.v = 0;
+            if (end) {
+                progress.target = progress.p + .11f * v > .45f ? 1.f : 0.f;
+                progress.v = v;
+            }
+        }
+        if (end) {
+            dragging = false;
+            gesture = 0;
+            last = Clock::now();
+        }
+        queue();
+    }
+    void frame() {
+        queued = false;
+        if (!visible)
+            return;
+        auto now = Clock::now();
+        float dt = std::chrono::duration<float>(now - last).count();
+        last = now;
+        if (returning) {
+            renderReturn(dt);
+            return;
+        }
+        if (quickActive) {
+            renderQuick(dt);
+            return;
+        }
+        if (switching) {
+            renderSwitch(dt);
+            return;
+        }
+        bool active = false;
+        if (closing) {
+            exitTime += std::min(.04f, dt);
+            if (exitTime >= exitDuration || exitStart <= .004f) {
+                hide();
+                return;
+            }
+            float t = exitTime / exitDuration;
+            progress.p = exitStart * (1 - overviewEase(focus.motion, t, true));
+            active = true;
+        } else if (!dragging) {
+            if (opening && progress.target == 1 && style.speed > 0) {
+                enterTime += std::min(.04f, dt);
+                float t = std::min(1.f, enterTime / std::clamp(.32f * 28.f / style.speed, .18f, .54f));
+                progress.p = overviewEase(focus.motion, t, false);
+                opening = active = t < 1;
+            } else {
+                opening = false;
+                active = progress.step(dt, style.speed, style.damping);
+            }
+            active |= slide.step(dt, style.speed, style.damping);
+            active |= reflow.step(dt, style.speed, style.damping);
+            if (!progress.target && progress.p <= .028f) {
+                hide();
+                return;
+            }
+        }
+        float p = std::clamp(progress.p, 0.f, 1.f);
+        // Never present a blur-only surface at the closed end of a direct manipulation.
+        // Keep the gesture alive while the fingers remain down so reversal still works.
+        if (dragging && p <= .004f) {
+            focus.conceal();
+            ShowWindow(w, SW_HIDE);
+            if (previousMaterial != 0) {
+                backdrop(w, 0);
+                previousMaterial = 0;
+            }
+            return;
+        }
+        int effect = (style.material >= 2 && style.material <= 4 && p < .105f) ? 0 : style.material;
+        if (previousMaterial != effect) {
+            backdrop(w, effect);
+            previousMaterial = effect;
+        }
+        UINT color = std::array<UINT, 4>{0x65d6ff, 0xbba1ff, 0xffad81, 0x64ecc3}[style.accent];
+        auto &g = gpu;
+        g.ctx->BeginDraw();
+        g.ctx->Clear(ColorF(0x0c101c, style.material == 0   ? 0
+                                      : style.material == 5 ? p
+                                                            : style.opacity * .01f * p));
+        if (style.material == 7 && shell.current >= 0) {
+            g.cover(g.picture(shell.walls[shell.current], g.width), wallpaperArea(), p);
+            g.box({0, 0, W, H}, 0, 0x101223, p * style.opacity * .01f);
+        }
+        if (style.material == 6) {
+            g.cover(g.picture(imagePath, g.width), {0, 0, W, H}, p);
+            g.box({0, 0, W, H}, 0, 0x0c101c, p * .01f * style.opacity);
+        }
+        float barAlpha = std::clamp((p - .12f) / .80f, 0.f, 1.f);
+        barAlpha = barAlpha * barAlpha * (3 - 2 * barAlpha);
+        auto textLabel = [&](const wstring &text, Box box, float opacity, bool center = true) {
+            if (box.w <= 0 || opacity <= 0)
+                return;
+            if (!focus.motion || box.h < 19 * k ||
+                !xamlCaption(focus.motion, text.c_str(), box.x / k, (box.y + box.h * .5f) / k - 10, box.w / k,
+                             0xffffff, center ? -opacity : opacity))
+                g.label(text, box, opacity, center);
+        };
+        for (int i = 0; i < int(shown.size()); i++) {
+            auto &a = *shown[i];
+            auto b = mix(a.prior, a.to, reflow.p);
+            float opacity = 1;
+            if (externalExit) {
+                opacity = std::clamp(p / std::max(.01f, exitStart), 0.f, 1.f);
+                b = mix({b.x + .05f * b.w, b.y + .08f * b.h, .90f * b.w, .90f * b.h}, b, opacity);
+            } else if (!style.origin && !(closing && a.hwnd == activate)) {
+                // Translate disjoint groups away from the centre so two windows on the same ray don't pile
+                // up.
+                float dx = b.x + b.w * .5f - W * .5f, dy = b.y + b.h * .5f - H * .5f;
+                float sx = dx < 0 ? -1.f : 1.f, sy = dy < 0 ? -1.f : 1.f;
+                float tx = dx * .24f, ty = dy * .24f;
+                if (std::abs(dx) / W > std::abs(dy) / H)
+                    tx += sx * (.50f * W + .42f * b.w) * style.travel;
+                else
+                    ty += sy * (.50f * H + .42f * b.h) * style.travel;
+                Box src{b.x + tx + .08f * b.w, b.y + ty + .08f * b.h, .84f * b.w, .84f * b.h};
+                b = mix(src, b, p);
+            } else if (!a.concealed) {
+                b = mix(a.from, b, p);
+                opacity = 1.f;
+            } else {
+                // A minimized or fully obscured window has no visible start rect.
+                float reveal = std::clamp((p - .40f) / .60f, 0.f, 1.f);
+                opacity = reveal * reveal * (3 - 2 * reveal);
+                b = mix({b.x + .08f * b.w, b.y + .08f * b.h, .84f * b.w, .84f * b.h}, b, reveal);
+            }
+            if (i == moving) {
+                b = grip;
+                b.x += dragX;
+                b.y += dragY;
+            }
+            if (closing && !externalExit)
+                opacity *= std::clamp(p * (a.hwnd == activate ? 9.f : 3.f), 0.f, 1.f);
+            a.content = b;
+            bool sel = i == selected;
+            float alpha = std::clamp((p - .68f) / .32f, 0.f, 1.f) * opacity;
+            float title = style.titles ? std::min(32 * k, b.h * .32f) : 0;
+            bool attached = style.caption == 1;
+            Box tile{b.x - 2 * k, b.y - 2 * k - (attached && style.above() ? title : 0), b.w + 4 * k,
+                     b.h + 4 * k + (attached ? title : 0)};
+            a.closeHit = {};
+            a.labelBox = {};
+            a.hit = b;
+            float radius = std::min(style.round * k, b.h * .18f);
+            if (alpha > 0) {
+                for (int j = 3; j > 0; j--) {
+                    float f = j * 2 * k;
+                    g.box({tile.x - f, tile.y - f * .2f, tile.w + 2 * f, tile.h + 1.6f * f}, radius + f, 0,
+                          .08f * alpha);
+                }
+                g.box(tile, radius, 0x151722, (attached || style.cards ? .93f : .44f) * alpha);
+                g.box(tile, radius, sel ? color : 0xffffff, (sel ? .96f : .26f) * alpha, sel ? 2.4f * k : k);
+                if (title > 10 * k) {
+                    float gap = attached ? 0.f : 4 * k;
+                    Box caption{b.x, style.above() ? b.y - title - gap : b.y + b.h + gap, b.w, title};
+                    a.labelBox = caption;
+                    if (style.caption == 0)
+                        g.box(caption, title * .5f, 0x0d111b, .70f * alpha);
+                    float icon =
+                        (a.icon && style.icons && caption.w > 64 * k) ? std::min(title * .78f, 20 * k) : 0;
+                    if (icon)
+                        g.cover(a.icon.get(), {caption.x + 6 * k, caption.y + (title - icon) / 2, icon, icon},
+                                alpha);
+                    float closeWidth = style.closeButton && caption.w >= 52 * k ? 30 * k : 0.f;
+                    textLabel(
+                        a.name,
+                        {caption.x + 10 * k + icon, caption.y, caption.w - 18 * k - icon - closeWidth, title},
+                        alpha, !attached);
+                    if (closeWidth) {
+                        a.closeHit = {caption.x + caption.w - closeWidth, caption.y, closeWidth, title};
+                        textLabel(L"×", a.closeHit, alpha);
+                    }
+                    a.hit.h += title + gap;
+                    if (style.above())
+                        a.hit.y = caption.y;
+                }
+                if (!a.thumb)
+                    g.label(a.app, b, alpha);
+            }
+            if (a.thumb) {
+                DWM_THUMBNAIL_PROPERTIES prop{};
+                prop.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE;
+                prop.rcDestination = b.pixels();
+                prop.opacity = BYTE(opacity * 255);
+                prop.fVisible = b.w > 1 && b.h > 1 && prop.opacity > 0;
+                DwmUpdateThumbnailProperties(a.thumb, &prop);
+            }
+        }
+        tabs.clear();
+        tabIds = shell.ids;
+        if (style.showBar() && shell.current >= 0) {
+            int n = int(shell.names.size());
+            bool miniBar = style.previews();
+            float tw = std::min((miniBar ? 180 : 148) * k, W * .90f / (n + 1)),
+                  th = miniBar ? 132 * k : 39 * k, sy = style.bar ? H - th - 15 * k : 18 * k;
+            sy += (style.bar ? 1 : -1) * 18 * k * (1 - barAlpha);
+            float left = (W - (n + 1) * tw) / 2;
+            g.box({left - 6 * k, sy - 5 * k, (n + 1) * tw + 12 * k, th + 10 * k}, 16 * k, 0x10121b,
+                  .78f * barAlpha);
+            for (int i = 0; i <= n; i++) {
+                Box t{left + i * tw, sy, tw, th};
+                tabs.push_back(t);
+                if (i == dropDesk)
+                    g.box(t, 11 * k, color, .96f, 2 * k);
+                if (i == shell.current) {
+                    if (style.desktop == 2)
+                        g.box({t.x + tw * .25f, t.y + th - 3 * k, tw * .5f, 3 * k}, 1.5f * k, color,
+                              barAlpha);
+                    else
+                        g.box(t, 11 * k, color, .22f * barAlpha);
+                }
+                if (miniBar && i < n) {
+                    Box b{t.x + 8 * k, sy + 33 * k, tw - 16 * k, th - 42 * k};
+                    g.box(b, 6 * k, 0x30333c, barAlpha);
+                    g.cover(g.picture(shell.walls[i], 440), b, barAlpha);
+                    if (i == shell.current)
+                        g.box({t.x + tw * .38f, t.y + th - 5 * k, tw * .24f, 3 * k}, 2 * k, color, barAlpha);
+                    if ((!active || dragging || progress.target == 0) && moving < 0)
+                        for (auto &m : mini)
+                            if (m.id == shell.ids[i]) {
+                                auto r = m.q->from;
+                                Box z{b.x + b.w * r.x, b.y + b.h * r.y, b.w * r.w, b.h * r.h};
+                                DWM_THUMBNAIL_PROPERTIES props{};
+                                props.dwFlags = DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_RECTDESTINATION;
+                                props.rcDestination = z.pixels();
+                                props.opacity = BYTE(255 * barAlpha);
+                                props.fVisible = barAlpha > .1f;
+                                DwmUpdateThumbnailProperties(m.q->thumb, &props);
+                            }
+                    t.h = 32 * k;
+                }
+                textLabel(i < n ? shell.names[i] : L"＋", t, barAlpha);
+            }
+        }
+        if (shown.empty())
+            textLabel(L"没有匹配的窗口", {0, H / 2 - 20 * k, W, 40 * k}, p);
+        if (!filter.empty()) {
+            Box b{W * .35f, style.bar ? 0 : H - 40 * k, W * .3f, 38 * k};
+            g.box(b, 14 * k, 0x10121b, .9f * p);
+            textLabel(filter, b, p);
+        }
+        g.finish();
+        if (!IsWindowVisible(w))
+            ShowWindow(w, SW_SHOWNOACTIVATE);
+        if (overviewLabels(focus.motion)) {
+            if (!IsWindowVisible(focus.window)) {
+                RECT r{};
+                GetWindowRect(w, &r);
+                SetWindowPos(focus.window, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                             SWP_NOACTIVATE);
+                focus.reveal();
+            }
+        }
+        if (active)
+            queue();
+    }
+};
