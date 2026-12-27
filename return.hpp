@@ -4,6 +4,7 @@ struct Recall {
     DWORD pid;
     bool maximized;
     Box rect;
+    bool focused = false;
     bool valid() const {
         DWORD actual{};
         return GetWindowThreadProcessId(hwnd, &actual) && pid == actual && IsWindowVisible(hwnd);
@@ -21,7 +22,8 @@ Spring retreat{};
 int handoff = 0;
 Clock::time_point handoffTime{};
 int settledSamples = 0;
-HWND restoreForeground{};
+HWND restoreForeground{}, restoreTarget{};
+unsigned orderCorrections{};
 Group &history(GUID id) {
     for (auto &group : histories)
         if (group.id == id)
@@ -86,6 +88,23 @@ bool startReturn(bool up) {
                               {float(r.left - m.left), float(r.top - m.top), float(r.right - r.left),
                                float(r.bottom - r.top)}});
     }
+    if (!up) {
+        auto foreground = GetForegroundWindow();
+        for (auto &a : transition)
+            a.focused = a.hwnd == foreground;
+        // MRU order is not necessarily the visible stacking order (especially pinned windows).
+        std::map<HWND, int> rank;
+        int index = 0;
+        for (HWND h = GetTopWindow(nullptr); h && index < 8192; h = GetWindow(h, GW_HWNDNEXT))
+            rank.emplace(h, index++);
+        std::stable_sort(transition.begin(), transition.end(), [&](auto &a, auto &b) {
+            auto pos = [&](HWND h) {
+                auto it = rank.find(h);
+                return it == rank.end() ? index : it->second;
+            };
+            return pos(a.hwnd) < pos(b.hwnd);
+        });
+    }
     if (up) {
         // An application opened since Show Desktop should get normal overview semantics.
         if (!transition.empty()) {
@@ -100,6 +119,9 @@ bool startReturn(bool up) {
     }
     if (transition.empty())
         return false;
+    auto primary = std::find_if(transition.begin(), transition.end(), [](auto &a) { return a.focused; });
+    restoreTarget = primary == transition.end() ? transition.front().hwnd : primary->hwnd;
+    orderCorrections = 0;
     bindDesktop();
     for (auto it = transition.rbegin(); it != transition.rend(); ++it)
         for (auto &q : items)
@@ -144,6 +166,7 @@ void applyReturn() {
         return;
     }
     auto &memory = history(returnId).list;
+    restoreForeground = GetForegroundWindow();
     memory.clear();
     for (auto it = transition.rbegin(); it != transition.rend(); ++it) {
         auto &a = *it;
@@ -154,14 +177,15 @@ void applyReturn() {
             continue;
         if (restoreMode) {
             if (IsIconic(a.hwnd))
-                ShowWindowAsync(a.hwnd, a.maximized ? SW_SHOWMAXIMIZED : SW_RESTORE);
+                ShowWindowAsync(a.hwnd, a.hwnd == restoreTarget
+                                            ? (a.maximized ? SW_SHOWMAXIMIZED : SW_RESTORE)
+                                            : SW_SHOWNOACTIVATE);
         } else if (!IsIconic(a.hwnd) && ShowWindowAsync(a.hwnd, SW_SHOWMINNOACTIVE))
             memory.push_back(a);
     }
     std::reverse(memory.begin(), memory.end());
     // Restore requests are asynchronous. Preserve the original top window only
     // if the foreground still belongs to this restoration.
-    restoreForeground = GetForegroundWindow();
     handoff = 1;
     handoffTime = Clock::now();
 }
@@ -177,12 +201,37 @@ void checkReturn() {
             break;
         }
     settledSamples = busy ? 0 : settledSamples + 1;
-    if (restoreMode && settledSamples == 1 && !transition.empty() && transition.front().valid()) {
+    if (restoreMode && settledSamples == 1 && !transition.empty()) {
         HWND current = GetForegroundWindow();
-        if (current != transition.front().hwnd &&
-            (current == restoreForeground ||
-             std::any_of(transition.begin(), transition.end(), [&](auto &a) { return a.hwnd == current; })))
-            SetForegroundWindow(transition.front().hwnd);
+        if (current == restoreForeground || !current ||
+            std::any_of(transition.begin(), transition.end(), [&](auto &a) { return a.hwnd == current; })) {
+            // Only correct inverted pairs. Never raise a whole stack above unrelated applications.
+            std::map<HWND, int> order;
+            int rank = 0;
+            for (HWND h = GetTopWindow(nullptr); h && rank < 8192; h = GetWindow(h, GW_HWNDNEXT))
+                order.emplace(h, rank++);
+            HWND previous = nullptr;
+            bool canFocus = false;
+            for (auto &a : transition) {
+                DWORD cloak{};
+                if (!a.valid() || IsIconic(a.hwnd) || !order.contains(a.hwnd) ||
+                    FAILED(DwmGetWindowAttribute(a.hwnd, DWMWA_CLOAKED, &cloak, sizeof cloak)) || cloak)
+                    continue;
+                if (a.hwnd == restoreTarget)
+                    canFocus = true;
+                if (previous && order[a.hwnd] < order[previous] &&
+                    !((GetWindowLong(a.hwnd, GWL_EXSTYLE) ^ GetWindowLong(previous, GWL_EXSTYLE)) &
+                      WS_EX_TOPMOST)) {
+                    SetWindowPos(a.hwnd, previous, 0, 0, 0, 0,
+                                 SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                                     SWP_NOOWNERZORDER);
+                    ++orderCorrections;
+                }
+                previous = a.hwnd;
+            }
+            if (canFocus && current != restoreTarget && GetForegroundWindow() == current)
+                SetForegroundWindow(restoreTarget);
+        }
     }
     float elapsed = std::chrono::duration<float>(Clock::now() - handoffTime).count();
     // Keep a fully opaque final composition during the native minimize/restore.

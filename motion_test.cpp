@@ -5,8 +5,9 @@ int main(int argc, char **argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     Overview v;
-    v.w = CreateWindowEx(WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST, L"STATIC",
-                         L"TaskViewX Motion Test", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr,
+    v.w = CreateWindowEx((inspect.starts_with("pixels") ? WS_EX_TOOLWINDOW : WS_EX_APPWINDOW) |
+                             WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST,
+                         L"STATIC", L"TaskViewX Motion Test", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr,
                          GetModuleHandle(nullptr), nullptr);
     if (!v.w)
         return 1;
@@ -87,6 +88,140 @@ int main(int argc, char **argv) {
         v.quick(0, true);
         puts("only remote windows, cancel without changing desktop PASS");
         return 0;
+    }
+    if (inspect.starts_with("pixels")) {
+        static unsigned activated[2]{};
+        WNDCLASS wc{};
+        wc.hInstance = GetModuleHandle(nullptr);
+        wc.lpszClassName = L"TaskViewX.ColorFixture";
+        wc.lpfnWndProc = [](HWND h, UINT msg, WPARAM a, LPARAM b) -> LRESULT {
+            auto index = GetWindowLongPtr(h, GWLP_USERDATA);
+            if (msg == WM_ACTIVATE && LOWORD(a) != WA_INACTIVE)
+                activated[index]++;
+            if (msg == WM_PAINT) {
+                PAINTSTRUCT ps{};
+                auto dc = BeginPaint(h, &ps);
+                auto brush = CreateSolidBrush(index ? RGB(246, 80, 32) : RGB(26, 210, 142));
+                FillRect(dc, &ps.rcPaint, brush);
+                DeleteObject(brush);
+                EndPaint(h, &ps);
+                return 0;
+            }
+            return DefWindowProc(h, msg, a, b);
+        };
+        RegisterClass(&wc);
+        auto work = v.monitor.rcWork;
+        POINT center{(work.left + work.right) / 2, (work.top + work.bottom) / 2};
+        HWND windows[2]{};
+        for (int i = 1; i >= 0; --i) {
+            auto h = windows[i] =
+                CreateWindowEx(WS_EX_APPWINDOW, wc.lpszClassName, L"TaskViewX.FlashFixture",
+                               WS_OVERLAPPEDWINDOW, center.x - 300 + i * 90, center.y - 230 + i * 40, 600,
+                               460, nullptr, nullptr, wc.hInstance, nullptr);
+            SetWindowLongPtr(h, GWLP_USERDATA, i);
+            ShowWindow(h, i && inspect == "pixels-max" ? SW_SHOWMAXIMIZED : SW_SHOWNOACTIVATE);
+            UpdateWindow(h);
+        }
+        SetWindowPos(windows[0], HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        DwmFlush();
+        POINT old{};
+        GetCursorPos(&old);
+        if (GetAncestor(WindowFromPoint(center), GA_ROOT) != windows[0] || GetAsyncKeyState(VK_LBUTTON) < 0)
+            return 144;
+        SetCursorPos(center.x, center.y);
+        POINT actual{};
+        GetCursorPos(&actual);
+        if (actual.x != center.x || actual.y != center.y ||
+            GetAncestor(WindowFromPoint(actual), GA_ROOT) != windows[0])
+            return 145;
+        INPUT mouse[2]{};
+        mouse[0].type = mouse[1].type = INPUT_MOUSE;
+        mouse[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+        mouse[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        SendInput(2, mouse, sizeof(INPUT));
+        for (int n = 0; n < 20; ++n) {
+            MSG m{};
+            while (PeekMessage(&m, nullptr, 0, 0, PM_REMOVE))
+                DispatchMessage(&m);
+            Sleep(3);
+        }
+        GetCursorPos(&actual);
+        if (actual.x == center.x && actual.y == center.y)
+            SetCursorPos(old.x, old.y);
+        SetWindowPos(windows[0], HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        DwmFlush();
+        printf("initialHit=%d\n", GetAncestor(WindowFromPoint(center), GA_ROOT) == windows[0]);
+        if (GetAncestor(WindowFromPoint(center), GA_ROOT) != windows[0] ||
+            GetForegroundWindow() != windows[0])
+            return 146;
+        auto isolate = [&] {
+            v.shown.clear();
+            v.items.clear();
+            for (auto h : {windows[1], windows[0]}) {
+                auto q = std::make_unique<Item>();
+                q->hwnd = h;
+                q->raise(v.w);
+                v.items.push_back(std::move(q));
+            }
+            v.prepared = true;
+        };
+        auto pump = [&] {
+            MSG msg{};
+            while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
+                DispatchMessage(&msg);
+        };
+        auto swap = v.gpu.swap.get();
+        auto original = v.w;
+        int bad = 0, samples = 0, otherColor = 0, beforeHide = 0;
+        for (int pass = 0; pass < 2; pass++) {
+            isolate();
+            if (!v.startReturn(pass == 1))
+                return 140;
+            v.returnMotion(pass ? 1.f : -1.f, 0, true, false);
+            auto start = Clock::now();
+            activated[0] = activated[1] = 0;
+            bool seen = false;
+            while (Clock::now() - start < std::chrono::milliseconds(850)) {
+                pump();
+                if (v.returning && v.handoff > 0)
+                    v.checkReturn();
+                else if (v.queued)
+                    v.frame();
+                if (pass) {
+                    auto dc = GetDC(nullptr);
+                    auto pixel = GetPixel(dc, center.x, center.y);
+                    ReleaseDC(nullptr, dc);
+                    bool green = GetGValue(pixel) > 160 && GetRValue(pixel) < 75;
+                    if (green)
+                        seen = true;
+                    if (seen) {
+                        ++samples;
+                        if (!green) {
+                            ++bad;
+                            if (GetRValue(pixel) > 185 && GetGValue(pixel) < 125)
+                                ++otherColor;
+                            if (v.visible)
+                                ++beforeHide;
+                        }
+                    }
+                }
+                Sleep(5);
+            }
+            printf("restore=%d foregroundEvents=%u/%u overlaySame=%d swapSame=%d sampled=%d wrong=%d\n", pass,
+                   activated[0], activated[1], original == v.w, swap == v.gpu.swap.get(), samples, bad);
+        }
+        printf("frontHit=%d fg=%d backZoom=%d frontIconic=%d\n",
+               GetAncestor(WindowFromPoint(center), GA_ROOT) == windows[0],
+               GetForegroundWindow() == windows[0], IsZoomed(windows[1]), IsIconic(windows[0]));
+        bool preserved = GetForegroundWindow() == windows[0] &&
+                         GetAncestor(WindowFromPoint(center), GA_ROOT) == windows[0] &&
+                         !!IsZoomed(windows[1]) == (inspect == "pixels-max") && !activated[1] &&
+                         v.w == original && v.gpu.swap.get() == swap;
+        printf("corrections=%u preserved=%d\n", v.orderCorrections, preserved);
+        for (auto h : windows)
+            DestroyWindow(h);
+        printf("otherColor=%d beforeHide=%d\n", otherColor, beforeHide);
+        return samples > 10 && !bad && preserved ? 0 : 141;
     }
     if (inspect == "return") {
         auto make = [](int x) {

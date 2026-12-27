@@ -2,6 +2,12 @@
 
 ## 本轮本机验证（未打包）
 
+### 三指恢复窗口
+
+在 Windows 11 Build 26300 上，`MotionTest pixels` 和 `MotionTest pixels-max` 使用两个重叠的纯色测试窗口。测试会短暂将光标移到测试窗口，确认命中后发送点击并恢复光标。确认前排窗口已获得焦点后，测试刻意反转缓存顺序，通过手势逻辑收起并恢复窗口。在重叠区域首次出现前排颜色后，普通、后排最大化两轮分别采到 43、46 个中心点样本，均未出现错色。两次前排各收到一次激活事件，后排均为零，窗口句柄与交换链指针保持一致。
+
+颜色采样只在测试程序中使用。单点采样无法覆盖所有显示帧、其他区域、跨进程应用重绘或真实触控板操作。早期未确认测试窗口初始前台状态的试跑有错色，不能据此认定用户所见闪烁的原因。
+
 - Windows 11 26300 上，来自另一进程的 Win + Tab、Alt + Tab 均显示 TaskViewX。UI Automation 直接切换 Explorer 的 TaskViewButton 时，检测到原生界面后成功转接一次。该路径需要可识别的原生标题和可用的任务栏按钮，无法保证原生界面零闪现。
 - 贴靠组通过 [IsWindowArranged](https://learn.microsoft.com/en-us/windows/win32/winmsg/winuser/nf-winuser-iswindowarranged) 与同屏可见窗口的占用范围推断，不读取系统组 ID。两张实际半屏预览在两种概览中间隔均为 7 DIP。只有一个贴靠窗口时保留独立预览。最小化、分屏不完整、同屏多组重叠时可能无法识别。
 - 测试进程用系统鼠标输入在自己的预览中选中普通和最小化测试窗口，两者均获得前台。仅向后台窗口投递点击消息时仍观察到前台请求失败。Shell 辅助激活只用于 26300 且核对窗口句柄和当前桌面，接口布局参考 [Windows 桌面接口定义](https://github.com/RadAd/DesktopsMenu/blob/master/Win10Desktops.h)。
