@@ -1,4 +1,5 @@
 #include "touch.hpp"
+#include "minimize_pose.hpp"
 #include <cstdio>
 int main(int argc, char **argv) {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
@@ -10,6 +11,22 @@ int main(int argc, char **argv) {
             auto hr = c->Read(i, &v);
             printf("setting %d hr=%08lx value=%lu\n", i, hr, v);
         }
+    for (int style = 0; style < 3; ++style) {
+        auto prev = minimizePose(style, 0);
+        if (prev.x || prev.y || prev.scale != 1 || prev.opacity != 1)
+            return 40;
+        for (int i = 1; i <= 100; ++i) {
+            auto pose = minimizePose(style, i / 100.f);
+            if (pose.x < prev.x || pose.y < prev.y || pose.scale > prev.scale || pose.scale <= 0 ||
+                pose.opacity > prev.opacity || pose.opacity < 0 || (style == 2 && (pose.x || pose.y)) ||
+                (style == 1 && pose.x != pose.y) || (style == 0 && i == 50 && pose.x <= pose.y))
+                return 41;
+            prev = pose;
+        }
+        if (prev.opacity || (style != 2 && (prev.x != 1 || prev.y != 1)))
+            return 42;
+    }
+    puts("Three minimize styles, 101 positions each PASS");
     VerticalMotion mode;
     if (mode.swipe(.1f, false) || mode.swipe(.2f, false) != 1 || mode.swipe(.8f, false) ||
         mode.swipe(-.4f, false) || mode.swipe(0, true) || mode.swipe(-.3f, false) != -1)

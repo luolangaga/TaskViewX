@@ -961,6 +961,7 @@ struct Overview {
             ++attempts;
             SetForegroundWindow(pending);
             if (attempts == 2 && GetForegroundWindow() == current && IsWindowEnabled(pending) &&
+                !IsHungAppWindow(pending) && (!current || !IsHungAppWindow(current)) &&
                 GetAncestor(pending, GA_ROOTOWNER) == pending && GetLastActivePopup(pending) == pending)
                 lastActivation = shell.activateView(pending);
         }

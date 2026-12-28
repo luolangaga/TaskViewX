@@ -1,4 +1,5 @@
 #pragma once
+#include "minimize_pose.hpp"
 // The mouse hook only posts coordinates. Never swallow the native click or
 // synchronously call foreign applications from the input pump.
 constexpr UINT minimizePress = WM_APP + 151;
@@ -12,7 +13,8 @@ struct MinimizeMotion {
     ULONGLONG deadline{}, released{};
     Clock::time_point start{};
     bool armed{}, playing{};
-    unsigned starts{}, completed{}, frames{};
+    int style{}, duration{};
+    unsigned starts{}, completed{}, frames{}, matches{};
     bool sameWindow() const {
         DWORD current{};
         return source && GetWindowThreadProcessId(source, &current) == tid && current == pid;
@@ -53,11 +55,41 @@ struct MinimizeMotion {
         // A cross-process WM_NCHITTEST can disagree with DWM at mixed scaling.
         TITLEBARINFOEX title{sizeof title};
         DWORD_PTR result{};
-        if (!SendMessageTimeout(h, WM_GETTITLEBARINFOEX, 0, reinterpret_cast<LPARAM>(&title),
-                                SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 14, &result) ||
-            !result || (title.rgstate[2] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_UNAVAILABLE)) ||
-            !PtInRect(&title.rgrect[2], pt))
+        if (IsHungAppWindow(h))
             return;
+        constexpr auto flags = SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT;
+        if (!SendMessageTimeout(h, WM_GETTITLEBARINFOEX, 0, reinterpret_cast<LPARAM>(&title), flags, 14,
+                                &result))
+            return;
+        if (result && !IsRectEmpty(&title.rgrect[2]) &&
+            !(title.rgstate[2] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_UNAVAILABLE))) {
+            if (!PtInRect(&title.rgrect[2], pt))
+                return;
+        } else {
+            // Extended WinUI title bars can expose HTMINBUTTON but no native rectangle.
+            DWORD_PTR hit{};
+            if (!SendMessageTimeout(h, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y), flags, 10, &hit))
+                return;
+            if (hit != HTMINBUTTON) {
+                // Chromium draws its own 46 DIP caption controls. Do not consume
+                // client clicks, and only play after the actual window is iconic.
+                wchar_t cls[64]{};
+                GetClassName(h, cls, 64);
+                if (hit != HTCLIENT || wcscmp(cls, L"Chrome_WidgetWin_1") != 0 ||
+                    !(GetWindowLong(h, GWL_STYLE) & WS_MAXIMIZEBOX))
+                    return;
+                RECT frame{};
+                if (FAILED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof frame)))
+                    return;
+                int dpi = GetDpiForWindow(h);
+                if (!dpi)
+                    return;
+                auto x = MulDiv(frame.right - pt.x, 96, dpi), y = MulDiv(pt.y - frame.top, 96, dpi);
+                if (x < 93 || x > 137 || y < 0 || y > 36)
+                    return;
+            }
+        }
+        ++matches;
         BOOL effects = TRUE;
         ANIMATIONINFO animation{sizeof animation};
         if (!SystemParametersInfo(SPI_GETCLIENTAREAANIMATION, 0, &effects, 0) || !effects ||
@@ -106,6 +138,8 @@ struct MinimizeMotion {
             reset();
             return;
         }
+        style = option(L"General", L"MinimizeStyle", 0, 0, 2);
+        duration = option(L"General", L"MinimizeMs", 320, 120, 750);
         armed = true;
         deadline = GetTickCount64() + 1500;
     }
@@ -129,21 +163,29 @@ struct MinimizeMotion {
             ++starts;
             frames = 0;
         }
-        float t = std::chrono::duration<float>(Clock::now() - start).count() / .235f;
+        float t = std::chrono::duration<float, std::milli>(Clock::now() - start).count() / duration;
         if (t >= 1) {
             ++completed;
             reset();
             return;
         }
-        float u = t * t * (3 - 2 * t);
-        float scale = 1 - .957f * u;
-        float x = std::lerp((bounds.left + bounds.right) * .5f, float(anchor.x), 1 - std::pow(1 - t, 2.f));
-        float y = std::lerp((bounds.top + bounds.bottom) * .5f, float(anchor.y), u);
+        auto pose = minimizePose(style, t);
+        float scale = pose.scale;
+        float x = std::lerp((bounds.left + bounds.right) * .5f, float(anchor.x), pose.x);
+        float y = std::lerp((bounds.top + bounds.bottom) * .5f, float(anchor.y), pose.y);
+        if (style == 0) {
+            // A centred source needs a visible arc even directly above the destination.
+            float dx = float(anchor.x) - (bounds.left + bounds.right) * .5f;
+            float dy = float(anchor.y) - (bounds.top + bounds.bottom) * .5f;
+            float bend = 16 * t * t * (1 - t) * (1 - t);
+            if (std::abs(dx) < std::abs(dy) * .25f)
+                x += dy * .11f * bend;
+        }
         float w = (bounds.right - bounds.left) * .5f * scale, h = (bounds.bottom - bounds.top) * .5f * scale;
         DWM_THUMBNAIL_PROPERTIES p{};
         p.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY;
         p.rcDestination = {LONG(x - w), LONG(y - h), LONG(x + w), LONG(y + h)};
-        p.opacity = BYTE(255 * std::min(1.f, (1 - t) * 3.5f));
+        p.opacity = BYTE(255 * pose.opacity);
         p.fVisible = TRUE;
         if (FAILED(DwmUpdateThumbnailProperties(thumb, &p))) {
             reset();

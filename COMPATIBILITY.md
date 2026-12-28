@@ -6,6 +6,14 @@ Build 26300，原生 Win32 测试窗口。跨进程 WM_NCHITTEST 在本机将部
 
 本机 DwmGetWindowAttribute 读取 DWMWA_TRANSITIONS_FORCEDISABLED 返回 E_INVALIDARG，跨进程设置和解除均返回 S_OK。读取失败时按默认开启过渡处理。仅在按钮按下且缩略图注册成功后修改单个窗口，最小化、取消、超时或正常退出时解除。不能保证异常退出时还原。可用 input-status.ps1 检查 MinimizeStarts、MinimizeCompleted、MinimizeFrames 和 MinimizeArmed。
 
+### 扩展标题栏与样式
+
+本机 TaskViewX 设置窗口、ChatGPT 都返回空的最小化矩形。前者使用 HTMINBUTTON，后者使用 Chromium 客户区按钮布局估算。实际点击两者标题栏按钮，IsIconic 为真，320 ms 下各提交 21 次缩略图更新。非标准布局、不同 DPI、不同应用版本可能无法匹配。通过 WinUI 自动化切换三种样式并调用预览，配置值依次为 1、2、0。Check 对每种样式检查 101 个进度点。未验证所有应用，也未做逐帧重复动画判定。
+
+### 未响应窗口的三指手势
+
+单独暂停测试窗口的消息循环，保持该窗口在前台，三指上滑成功。Clash Verge 未响应时观察到 DWM 的 Ghost 窗口成为前台，TaskViewX 的输入注册仍有效，两段连续采样中原始输入计数分别停在 7196 和 8150，切走后继续增长。增加仅在 Ghost 前台显示的非自动激活提示条。测试代理窗口下，验证提示条可见、可转移前台焦点、代理窗口消失后自动清理。尚未确认实机点击后的物理手势恢复率。
+
 ## 本轮本机验证
 
 ### 桌面栏与选中描边

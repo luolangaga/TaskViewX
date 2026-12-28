@@ -150,16 +150,18 @@ struct GPU {
     }
     com_ptr<ID2D1Bitmap> appIcon(HWND window, LPCWSTR path) {
         DWORD_PTR handle = 0;
-        SendMessageTimeout(window, WM_GETICON, ICON_BIG, GetDpiForWindow(window),
-                           SMTO_ABORTIFHUNG | SMTO_BLOCK, 4, &handle);
+        bool responsive = !IsHungAppWindow(window);
+        if (responsive)
+            responsive = SendMessageTimeout(window, WM_GETICON, ICON_BIG, GetDpiForWindow(window),
+                                            SMTO_ABORTIFHUNG | SMTO_BLOCK, 4, &handle) != 0;
         if (!handle)
             handle = GetClassLongPtr(window, GCLP_HICON);
-        if (!handle)
+        if (!handle && responsive)
             SendMessageTimeout(window, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 3, &handle);
         if (!handle)
             handle = GetClassLongPtr(window, GCLP_HICONSM);
         HICON owned{};
-        if (!handle && path && *path && ExtractIconEx(path, 0, &owned, nullptr, 1) == 1)
+        if (!handle && responsive && path && *path && ExtractIconEx(path, 0, &owned, nullptr, 1) == 1)
             handle = (DWORD_PTR)owned;
         if (!handle)
             handle = (DWORD_PTR)LoadIcon(nullptr, IDI_APPLICATION);

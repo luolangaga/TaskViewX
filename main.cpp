@@ -18,6 +18,8 @@
 TRACELOGGING_DEFINE_PROVIDER(provider, "TaskViewX",
                              (0xa7a16184, 0x384a, 0x4521, 0xa1, 0x8d, 0x55, 0x66, 0xa3, 0xbc, 0x21, 0x05));
 #include "minimize.hpp"
+#include "gesture_recovery.hpp"
+GestureRecovery recovery;
 MinimizeMotion minimizeMotion;
 std::atomic<bool> animateMinimize{};
 Overview overview;
@@ -235,6 +237,12 @@ LRESULT CALLBACK inputProc(HWND h, UINT msg, WPARAM a, LPARAM b) {
     auto &sensor = screen ? screenPad : pad;
     if (msg == WM_TIMER && a == 1 && receivePad) {
         repairPad(h);
+        static HWND previous{};
+        auto fg = GetForegroundWindow();
+        if (fg != previous || (fg && IsHungAppWindow(fg))) {
+            previous = fg;
+            PostMessage(host, GestureRecovery::refresh, 0, 0);
+        }
         return 0;
     }
     if (msg == WM_INPUT_DEVICE_CHANGE && a == GIDC_REMOVAL && HANDLE(b) == sensor.device) {
@@ -333,6 +341,7 @@ void report(HRESULT result) {
 void stopTouch() {
     touching = false;
     receivePad = false;
+    recovery.close();
     {
         std::lock_guard lock(padLock);
         contactQueue.clear();
@@ -481,6 +490,18 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                            (msg == WM_TIMER && (a == 42 || a == 44 || a == 50 || a == 81))))
             return 0;
         switch (msg) {
+        case GestureRecovery::refresh:
+            if (touching && !demo && !testing) {
+                // Ghost can cut off raw input without sending a final lift.
+                // Clear only an abandoned interaction, never a stationary live swipe.
+                if (gesture.axis && !usingScreen && GetTickCount64() - lastReport.load() > 350 &&
+                    GestureRecovery::isGhost(GetForegroundWindow()))
+                    resetPadInteraction();
+                recovery.update(v.visible || menuActive);
+                if (recovery.popup)
+                    SetTimer(w, 155, 350, nullptr);
+            }
+            return 0;
         case minimizePress:
             if (animateMinimize && !v.visible && !menuActive)
                 minimizeMotion.prepare(w, {GET_X_LPARAM(b), GET_Y_LPARAM(b)});
@@ -517,6 +538,14 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 return minimizeMotion.frames;
             case 25:
                 return minimizeMotion.armed;
+            case 26:
+                return animateMinimize.load();
+            case 27:
+                return minimizeMotion.matches;
+            case 28:
+                return recovery.offers;
+            case 29:
+                return recovery.activations;
             case 17:
                 return lastReport ? GetTickCount64() - lastReport.load() : 0;
             case 18:
@@ -1017,6 +1046,13 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             taskButtons.refresh();
             return 0;
         case WM_TIMER:
+            if (a == 155) {
+                if (recovery.popup && touching)
+                    recovery.update(v.visible || menuActive);
+                if (!recovery.popup)
+                    KillTimer(w, 155);
+                return 0;
+            }
             if (a == minimizeTimer) {
                 if (v.visible || menuActive)
                     minimizeMotion.reset();
