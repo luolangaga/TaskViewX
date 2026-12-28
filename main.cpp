@@ -21,7 +21,7 @@ TRACELOGGING_DEFINE_PROVIDER(provider, "TaskViewX",
 #include "gesture_recovery.hpp"
 GestureRecovery recovery;
 MinimizeMotion minimizeMotion;
-std::atomic<bool> animateMinimize{};
+
 Overview overview;
 Pad pad, screenPad;
 HWND screenWindow{};
@@ -62,6 +62,8 @@ void CALLBACK changes(HWINEVENTHOOK, DWORD event, HWND h, LONG id, LONG, DWORD, 
     if (!overview.visible && !GetParent(h) && !(GetWindowLong(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) {
         if (event != EVENT_SYSTEM_FOREGROUND)
             overview.quickReuseUntil = 0;
+        if (dockWake && animateMinimize && (event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE))
+            SetEvent(dockWake);
         if (event == EVENT_SYSTEM_FOREGROUND && overview.promote(h))
             return;
         overview.prepared = false;
@@ -159,13 +161,23 @@ bool taskbarPoint(POINT pt) {
 }
 LRESULT CALLBACK mouseHook(int code, WPARAM msg, LPARAM data) {
     static bool caught = false;
+    static DockTarget restoring{};
     if (code == HC_ACTION && enabled) {
+        if (msg == WM_LBUTTONUP && restoring.window) {
+            auto target = restoring;
+            restoring = {};
+            auto pt = reinterpret_cast<MSLLHOOKSTRUCT *>(data)->pt;
+            if (target.valid() && PtInRect(&target.button, pt) && IsIconic(target.window))
+                PostMessage(host, dockRestore, (WPARAM)target.window, MAKELPARAM(pt.x, pt.y));
+            return 1;
+        }
         if (msg == WM_LBUTTONUP && caught) {
             caught = false;
             return 1;
         }
         if (msg == WM_LBUTTONDOWN) {
             caught = false;
+            restoring = {};
             auto list = buttons.load();
             if (list)
                 for (auto &button : *list)
@@ -175,6 +187,9 @@ LRESULT CALLBACK mouseHook(int code, WPARAM msg, LPARAM data) {
                     }
             if (animateMinimize && !opened && !menuActive) {
                 auto pt = reinterpret_cast<MSLLHOOKSTRUCT *>(data)->pt;
+                if (!held(VK_CONTROL) && !held(VK_SHIFT) && !held(VK_MENU) && !held(VK_LWIN) &&
+                    !held(VK_RWIN) && dockLookup(nullptr, pt, restoring))
+                    return 1;
                 PostMessage(host, minimizePress, 0, MAKELPARAM(pt.x, pt.y));
             }
             // Leave the original click intact. Explorer owns the target and the foreground.
@@ -502,6 +517,16 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                     SetTimer(w, 155, 350, nullptr);
             }
             return 0;
+        case dockRestore: {
+            DockTarget target{};
+            POINT pt{GET_X_LPARAM(b), GET_Y_LPARAM(b)};
+            if (dockLookup(HWND(a), pt, target) && target.single && PtInRect(&target.button, pt) &&
+                IsIconic(target.window)) {
+                if (!animateMinimize || v.visible || menuActive || !minimizeMotion.expand(w, target))
+                    v.focusTarget(target.window);
+            }
+            return 0;
+        }
         case minimizePress:
             if (animateMinimize && !v.visible && !menuActive)
                 minimizeMotion.prepare(w, {GET_X_LPARAM(b), GET_Y_LPARAM(b)});
@@ -548,6 +573,22 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 return recovery.activations;
             case 30:
                 return minimizeMotion.lastBandCount;
+            case 31:
+                return minimizeMotion.mapped;
+            case 32:
+                return minimizeMotion.expansions;
+            case 33:
+                return minimizeMotion.maxGap;
+            case 34:
+                return minimizeMotion.lastX;
+            case 35:
+                return minimizeMotion.lastY;
+            case 36: {
+                auto dock = dockSnapshot.load();
+                return dock ? dock->targets.size() : 0;
+            }
+            case 37:
+                return minimizeMotion.lastMs;
             case 17:
                 return lastReport ? GetTickCount64() - lastReport.load() : 0;
             case 18:
@@ -577,8 +618,13 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             return 4 | (enabled ? 1 : 0) | (touching ? 2 : 0);
         case CONFIG:
             animateMinimize = !demo && !testing && option(L"General", L"MinimizeMotion", 0);
-            if (!animateMinimize)
+            if (dockWake)
+                SetEvent(dockWake);
+            if (!animateMinimize) {
                 minimizeMotion.reset();
+                genie::shutdown();
+            } else
+                SetTimer(w, 160, 150, nullptr);
             if (!v.visible) {
                 v.prepared = false;
                 SetTimer(w, 44, 80, nullptr);
@@ -1048,6 +1094,17 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             taskButtons.refresh();
             return 0;
         case WM_TIMER:
+            if (a == 159) {
+                KillTimer(w, 159);
+                genie::expire();
+                return 0;
+            }
+            if (a == 160) {
+                KillTimer(w, 160);
+                if (animateMinimize)
+                    genie::warm();
+                return 0;
+            }
             if (a == 155) {
                 if (recovery.popup && touching)
                     recovery.update(v.visible || menuActive);
@@ -1117,6 +1174,10 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 return 0;
             }
             if (a == 44) {
+                if (minimizeMotion.playing || minimizeMotion.armed) {
+                    SetTimer(w, 44, 180, nullptr);
+                    return 0;
+                }
                 KillTimer(w, 44);
                 if (!v.visible && !v.verifying && !v.prepared && !gesture.axis && !v.gpu.sleeping &&
                     !v.gpu.reduced)
@@ -1263,7 +1324,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int) {
         return 3;
     }
     auto minimizeEvents = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, nullptr,
-                                        changes, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                                          changes, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     auto fg = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, changes, 0, 0,
                               WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     auto objects = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, nullptr, changes, 0, 0,
@@ -1288,6 +1349,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int) {
     std::thread watcher;
     if (!demo && !testing) {
         shellWake = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+        dockWake = CreateEvent(nullptr, FALSE, FALSE, nullptr);
         buttonOwner = host;
         if (stopWatch)
             watcher = std::thread(watchButtons, stopWatch);
@@ -1345,6 +1407,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int) {
         thread.join();
     }
     minimizeMotion.reset();
+    genie::shutdown();
     if (minimizeEvents)
         UnhookWinEvent(minimizeEvents);
     UnhookWinEvent(fg);
@@ -1361,6 +1424,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int) {
     }
     if (stopWatch)
         CloseHandle(stopWatch);
+    if (dockWake)
+        CloseHandle(dockWake);
     if (shellWake)
         CloseHandle(shellWake);
     Shell_NotifyIcon(NIM_DELETE, &tray);

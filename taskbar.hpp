@@ -50,28 +50,41 @@ inline bool nativeOverview(HWND h) {
     return !wcscmp(cls, L"XamlExplorerHostIslandWindow") &&
            (!wcscmp(title, L"任务视图") || !wcscmp(title, L"工作檢視") || !_wcsicmp(title, L"Task View"));
 }
+#include "dock.hpp"
 inline void watchButtons(HANDLE stop) {
     winrt::init_apartment();
     winrt::com_ptr<IUIAutomation> u;
     if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(u.put()))))
         return;
-    HANDLE events[]{stop, shellWake};
+    DesktopShell dockShell;
+    dockShell.connect();
+    HANDLE events[]{stop, shellWake, dockWake};
     winrt::com_ptr<IUIAutomationTogglePattern> toggle;
     do {
         auto list = std::make_shared<Buttons>();
+        auto dock = std::make_shared<DockSnapshot>();
         for (auto name : {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"}) {
             HWND bar = nullptr;
             while ((bar = FindWindowEx(nullptr, bar, name, nullptr))) {
                 auto button = TaskButton::findButton(
                     u.get(), bar, !wcscmp(name, L"Shell_TrayWnd") ? toggle.put() : nullptr);
+                if (animateMinimize)
+                    readDock(u.get(), bar, *dock, dockShell.build == 26300 ? dockShell.views.get() : nullptr);
                 if (button.tray)
                     list->push_back(button);
             }
         }
+        dock->stamp = GetTickCount64();
+        dockSnapshot.store(dock);
         buttons.store(list);
         if (auto window = buttonOwner.load())
             PostMessage(window, ButtonRefresh, 0, 0);
-        auto reason = WaitForMultipleObjects(shellWake ? 2 : 1, events, FALSE, 1800);
+        auto reason = WaitForMultipleObjects(shellWake ? (dockWake ? 3 : 2) : 1, events, FALSE, 1800);
+        if (reason == WAIT_OBJECT_0 + 2) {
+            if (WaitForSingleObject(stop, 85) == WAIT_OBJECT_0)
+                return;
+            continue;
+        }
         if (reason == WAIT_OBJECT_0 + 1 && toggle) {
             HWND h = GetForegroundWindow();
             for (int i = 0; i < 10 && nativeOverview(h); ++i) {

@@ -1,7 +1,9 @@
 #pragma once
 #include "minimize_pose.hpp"
-// The mouse hook only posts coordinates. Never swallow the native click or
-// synchronously call foreign applications from the input pump.
+#include <thread>
+#include "genie.hpp"
+// Extended title bars keep their native click. Single-window taskbar restores are deferred until the visual
+// handoff.
 constexpr UINT minimizePress = WM_APP + 151;
 constexpr UINT_PTR minimizeTimer = 152;
 struct MinimizeMotion {
@@ -9,14 +11,55 @@ struct MinimizeMotion {
     DWORD pid{}, tid{};
     HTHUMBNAIL thumb{};
     SIZE native{};
-    std::vector<HTHUMBNAIL> bands;
+    bool curved{}, primed{}, placeholder{};
+    HWND initialFocus{};
     bool horizontal{}, reverse{};
     unsigned lastBandCount{};
     RECT bounds{};
-    POINT anchor{};
-    ULONGLONG deadline{}, released{};
+    POINT anchor{}, origin{};
+    ULONGLONG deadline{}, released{}, waitUntil{};
     Clock::time_point start{};
-    bool armed{}, playing{};
+    bool armed{}, playing{}, expanding{}, handing{}, mapped{};
+    unsigned expansions{}, maxGap{}, lastMs{}, lastX{}, lastY{};
+    float elapsed{};
+    Clock::time_point previous{};
+    HANDLE clockStop{};
+    std::thread pacing;
+    std::atomic<bool> posted{};
+    void stopClock() {
+        if (clockStop) {
+            SetEvent(clockStop);
+            if (pacing.joinable())
+                pacing.join();
+            CloseHandle(clockStop);
+            clockStop = nullptr;
+        }
+        posted = false;
+    }
+    ~MinimizeMotion() { stopClock(); }
+    void pace() {
+        using Wait = DWORD(WINAPI *)(UINT, const HANDLE *, DWORD);
+        static auto wait = reinterpret_cast<Wait>(
+            GetProcAddress(GetModuleHandle(L"dcomp.dll"), "DCompositionWaitForCompositorClock"));
+        if (!wait || !(clockStop = CreateEvent(nullptr, TRUE, FALSE, nullptr)))
+            return;
+        try {
+            pacing = std::thread([this, h = owner, stop = clockStop] {
+                while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
+                    DWORD r = wait(1, &stop, 55);
+                    if (r == WAIT_OBJECT_0)
+                        break;
+                    if (r != WAIT_OBJECT_0 + 1 && WaitForSingleObject(stop, 10) != WAIT_TIMEOUT)
+                        break;
+                    if (!posted.exchange(true) && !PostMessage(h, WM_TIMER, minimizeTimer, 0))
+                        posted = false;
+                }
+            });
+            SetTimer(owner, minimizeTimer, 80, nullptr);
+        } catch (...) {
+            stopClock();
+        }
+    }
     int style{}, duration{};
     unsigned starts{}, completed{}, frames{}, matches{};
     bool sameWindow() const {
@@ -31,16 +74,23 @@ struct MinimizeMotion {
         armed = false;
     }
     void reset() {
+        stopClock();
+        if (expanding && !handing && sameWindow() && IsIconic(source))
+            ShowWindowAsync(source, SW_RESTORE);
+
         restore();
         if (owner)
             KillTimer(owner, minimizeTimer);
-        for (auto band : bands)
-            DwmUnregisterThumbnail(band);
-        bands.clear();
+        if (curved) {
+            genie::clear(playing && !expanding && sameWindow() && IsIconic(source));
+            SetTimer(owner, 159, 30500, nullptr);
+            curved = false;
+        }
         if (thumb)
             DwmUnregisterThumbnail(thumb);
         if (overlay)
             DestroyWindow(overlay);
+        placeholder = primed = expanding = handing = false;
         owner = source = overlay = nullptr;
         thumb = nullptr;
         playing = false;
@@ -54,6 +104,16 @@ struct MinimizeMotion {
         return DefWindowProc(w, m, a, b);
     }
     void prepare(HWND hostWindow, POINT pt) {
+        auto fg = GetForegroundWindow();
+        DockTarget button{};
+        RECT active{};
+        if (fg && dockLookup(fg, pt, button) && button.single && PtInRect(&button.button, pt) &&
+            GetAncestor(WindowFromPoint(pt), GA_ROOT) == button.tray && !IsIconic(fg) &&
+            !IsHungAppWindow(fg) && GetWindowRect(fg, &active)) {
+            ++matches;
+            begin(hostWindow, fg, active, button, false);
+            return;
+        }
         HWND h = GetAncestor(WindowFromPoint(pt), GA_ROOT);
         RECT r{};
         if (!h || IsIconic(h) || !(GetWindowLong(h, GWL_STYLE) & WS_MINIMIZEBOX) || !GetWindowRect(h, &r) ||
@@ -97,20 +157,64 @@ struct MinimizeMotion {
             }
         }
         ++matches;
+        DockTarget dock{};
+        dockLookup(h, {}, dock);
+        begin(hostWindow, h, r, dock, false);
+    }
+    struct SavedFrame {
+        HWND window;
+        DWORD pid, tid;
+        RECT rect, work, normal;
+    };
+    std::vector<SavedFrame> saved;
+    void remember() {
+        WINDOWPLACEMENT placement{sizeof placement};
+        MONITORINFO mi{sizeof mi};
+        if (!GetWindowPlacement(source, &placement) ||
+            !GetMonitorInfo(MonitorFromWindow(source, MONITOR_DEFAULTTONEAREST), &mi))
+            return;
+        std::erase_if(saved, [&](auto &entry) { return entry.window == source || !IsWindow(entry.window); });
+        if (saved.size() >= 96)
+            saved.erase(saved.begin());
+        RECT r = bounds;
+        OffsetRect(&r, origin.x, origin.y);
+        saved.push_back({source, pid, tid, r, mi.rcWork, placement.rcNormalPosition});
+    }
+    bool expand(HWND hostWindow, const DockTarget &target) {
+        HWND h = target.window;
+        WINDOWPLACEMENT placement{sizeof placement};
+        if (!target.valid() || !IsIconic(h) || IsHungAppWindow(h) || !GetWindowPlacement(h, &placement))
+            return false;
+        RECT r = placement.rcNormalPosition;
+        MONITORINFO mi{sizeof mi};
+        if (!GetMonitorInfo(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi))
+            return false;
+        OffsetRect(&r, mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top);
+        if (placement.flags & WPF_RESTORETOMAXIMIZED)
+            r = mi.rcWork;
+        for (auto &old : saved)
+            if (old.window == h && old.pid == target.pid && old.tid == target.tid &&
+                EqualRect(&mi.rcWork, &old.work) && EqualRect(&placement.rcNormalPosition, &old.normal))
+                r = old.rect;
+        if (IsRectEmpty(&r))
+            return false;
+        return begin(hostWindow, h, r, target, true);
+    }
+    bool begin(HWND hostWindow, HWND h, RECT r, const DockTarget &dock, bool open) {
         BOOL effects = TRUE;
         ANIMATIONINFO animation{sizeof animation};
         if (!SystemParametersInfo(SPI_GETCLIENTAREAANIMATION, 0, &effects, 0) || !effects ||
             !SystemParametersInfo(SPI_GETANIMATION, sizeof animation, &animation, 0) ||
             !animation.iMinAnimate)
-            return;
+            return false;
         BOOL disabled = FALSE;
         if (SUCCEEDED(
                 DwmGetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &disabled, sizeof disabled)) &&
             disabled)
-            return;
+            return false;
         MONITORINFO mi{sizeof mi};
         if (!GetMonitorInfo(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi))
-            return;
+            return false;
         reset();
         auto m = mi.rcMonitor, work = mi.rcWork;
         OffsetRect(&r, -m.left, -m.top);
@@ -124,16 +228,52 @@ struct MinimizeMotion {
         }
         horizontal = work.left > m.left || work.right < m.right;
         reverse = horizontal ? work.left > m.left : work.top > m.top;
+        mapped = dock.window == h;
+        if (mapped) {
+            auto center = dock.center();
+            if (PtInRect(&m, center)) {
+                anchor = {center.x - m.left, center.y - m.top};
+                horizontal = dock.bar.right - dock.bar.left < dock.bar.bottom - dock.bar.top;
+                reverse = horizontal ? anchor.x < (m.right - m.left) / 2 : anchor.y < (m.bottom - m.top) / 2;
+            } else
+                mapped = false;
+        }
+        lastX = anchor.x + m.left;
+        lastY = anchor.y + m.top;
+        // Never present a full-monitor topmost surface over Explorer. The anchor
+        // stays at the real button, outside our client area, so the motion clips behind it.
+        RECT client = work, shared{};
+        if (mapped && IntersectRect(&shared, &client, &dock.bar)) {
+            if (horizontal) {
+                if (reverse)
+                    client.left = shared.right;
+                else
+                    client.right = shared.left;
+            } else {
+                if (reverse)
+                    client.top = shared.bottom;
+                else
+                    client.bottom = shared.top;
+            }
+        }
+        if (EqualRect(&client, &m))
+            --client.bottom;
+        if (IsRectEmpty(&client))
+            return false;
+        origin = {client.left, client.top};
+        OffsetRect(&bounds, m.left - client.left, m.top - client.top);
+        anchor.x += m.left - client.left;
+        anchor.y += m.top - client.top;
         WNDCLASS cls{};
         cls.hInstance = GetModuleHandle(nullptr);
         cls.lpfnWndProc = layer;
         cls.lpszClassName = L"TaskViewX.MinimizeMotion";
         if (!RegisterClass(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
-            return;
-        overlay = CreateWindowEx(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
-                                     WS_EX_TOOLWINDOW,
-                                 cls.lpszClassName, L"", WS_POPUP, m.left, m.top, m.right - m.left,
-                                 m.bottom - m.top, nullptr, nullptr, cls.hInstance, nullptr);
+            return false;
+        overlay = CreateWindowEx(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            cls.lpszClassName, L"", WS_POPUP, client.left, client.top, client.right - client.left,
+            client.bottom - client.top, nullptr, nullptr, cls.hInstance, nullptr);
         owner = hostWindow;
         source = h;
         tid = GetWindowThreadProcessId(h, &pid);
@@ -141,71 +281,85 @@ struct MinimizeMotion {
         BOOL on = TRUE;
         if (!overlay || !tid || FAILED(DwmRegisterThumbnail(overlay, h, &thumb)) ||
             FAILED(DwmQueryThumbnailSourceSize(thumb, &size)) || size.cx < 1 || size.cy < 1 ||
-            !SetTimer(owner, minimizeTimer, 10, nullptr) || !(GetAsyncKeyState(VK_LBUTTON) & 0x8000) ||
-            !sameWindow() || IsIconic(h) ||
+            !SetTimer(owner, minimizeTimer, 10, nullptr) ||
+            (!open && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) || !sameWindow() || !!IsIconic(h) != open ||
             FAILED(DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &on, sizeof on))) {
             reset();
-            return;
+            return false;
         }
         style = option(L"General", L"MinimizeStyle", 0, 0, 3);
         native = size;
-        if (style == 3) {
-            int length = horizontal ? size.cx : size.cy;
-            int count = std::min(length, std::clamp(length / 5, 96, 192));
-            for (int i = 1; i < count; ++i) {
-                HTHUMBNAIL band{};
-                if (FAILED(DwmRegisterThumbnail(overlay, h, &band)))
-                    break;
-                bands.push_back(band);
+        if (!open && style == 3 && !horizontal && !reverse && GetForegroundWindow() == source) {
+            DWM_THUMBNAIL_PROPERTIES p{};
+            p.dwFlags = DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION;
+            RECT frame{};
+            if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof frame))) {
+                OffsetRect(&frame, -origin.x, -origin.y);
+                p.rcDestination = frame;
+            } else
+                p.rcDestination = bounds;
+            p.fVisible = TRUE;
+            if (SUCCEEDED(DwmUpdateThumbnailProperties(thumb, &p))) {
+                placeholder = SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0,
+                                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
-            if (bands.size() < 8)
+        }
+        if (style == 3) {
+            curved = !horizontal && !reverse && genie::prepare(h, overlay, bounds, origin, open);
+            if (!curved)
                 style = 0;
         }
         duration = option(L"General", L"MinimizeMs", 320, 120, 750);
+        lastBandCount = 0;
         armed = true;
         deadline = GetTickCount64() + 1500;
-    }
-    bool drawFunnel(float time) {
-        Funnel f(time);
-        int count = int(bands.size()) + 1;
-        lastBandCount = count;
-        float nearEdge = float(horizontal ? bounds.right : bounds.bottom);
-        float farEdge = float(horizontal ? bounds.left : bounds.top);
-        if (reverse)
-            std::swap(nearEdge, farEdge);
-        float end = float(horizontal ? anchor.x : anchor.y);
-        float lo = float(horizontal ? bounds.top : bounds.left),
-              hi = float(horizontal ? bounds.bottom : bounds.right);
-        float target = float(horizontal ? anchor.y : anchor.x);
-        float throat = std::min(24.f * (GetDpiForWindow(overlay) / 96.f), (hi - lo) * .08f);
-        int length = horizontal ? native.cx : native.cy;
-        LONG prev = lround(f.edge(0, farEdge, nearEdge, end));
-        for (int i = 0; i < count; ++i) {
-            int j = reverse ? count - i - 1 : i;
-            int a = MulDiv(j, length, count), b = MulDiv(j + 1, length, count);
-            LONG next = lround(f.edge(float(i + 1) / count, farEdge, nearEdge, end));
-            float pinch = f.pinch((i + .5f) / count);
-            LONG left = lround(std::lerp(lo, target - throat, pinch));
-            LONG right = lround(std::lerp(hi, target + throat, pinch));
-            LONG top = std::min(prev, next), bottom = std::max(prev, next);
-            prev = next;
-            DWM_THUMBNAIL_PROPERTIES p{};
-            p.dwFlags = DWM_TNP_VISIBLE;
-            if (bottom > top && right > left && f.opacity > 0) {
-                p.dwFlags |= DWM_TNP_RECTSOURCE | DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY;
-                p.rcSource = horizontal ? RECT{a, 0, b, native.cy} : RECT{0, a, native.cx, b};
-                p.rcDestination =
-                    horizontal ? RECT{top, left, bottom, right} : RECT{left, top, right, bottom};
-                p.fVisible = TRUE;
-                p.opacity = BYTE(f.opacity * 255);
-            }
-            if (FAILED(DwmUpdateThumbnailProperties(i ? bands[i - 1] : thumb, &p)))
-                return false;
+        waitUntil = 0;
+        initialFocus = GetForegroundWindow();
+        expanding = open;
+        if (open) {
+            ++expansions;
+            tick();
         }
         return true;
     }
     void tick() {
+        posted = false;
         if (!sameWindow()) {
+            reset();
+            return;
+        }
+        if (handing) {
+            if (GetTickCount64() >= deadline || (!IsIconic(source) && GetTickCount64() >= released)) {
+                ++completed;
+                reset();
+            }
+            return;
+        }
+        if (curved && !playing) {
+            if (genie::ready()) {
+                // Ensure the image is already present before Explorer hides the source.
+                if (!primed && !expanding && !IsIconic(source) && GetForegroundWindow() == source &&
+                    genie::draw(0, anchor, 24.f * GetDpiForWindow(overlay) / 96.f)) {
+                    primed = SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0,
+                                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                }
+            } else if (IsIconic(source)) {
+                // Keep the full DWM image in place during a cold first capture.
+                if (placeholder && !expanding) {
+                    auto now = GetTickCount64();
+                    if (!waitUntil)
+                        waitUntil = now + 40;
+                    if (now < waitUntil)
+                        return;
+                }
+                genie::clear(false);
+                curved = false;
+                style = 0;
+            }
+        }
+        const HWND foreground = GetForegroundWindow();
+        if (expanding && foreground && foreground != initialFocus && foreground != source) {
+            expanding = false;
             reset();
             return;
         }
@@ -218,20 +372,37 @@ struct MinimizeMotion {
             return;
         }
         if (!playing) {
-            restore();
+            if (!expanding) {
+                restore();
+                remember();
+            }
             playing = true;
-            start = Clock::now();
             ++starts;
             frames = 0;
+            maxGap = 0;
+            elapsed = 0;
+            pace();
+            start = previous = Clock::now();
         }
-        float t = std::chrono::duration<float, std::milli>(Clock::now() - start).count() / duration;
-        if (t >= 1) {
+        auto now = Clock::now();
+        float dt = std::chrono::duration<float, std::milli>(now - previous).count();
+        if (frames && dt < 3)
+            return;
+        previous = now;
+        maxGap = std::max(maxGap, unsigned(dt + .5f));
+        elapsed += std::min(dt, 28.f);
+        lastMs = unsigned(std::chrono::duration<float, std::milli>(now - start).count());
+        float t = std::min(1.f, elapsed / duration);
+        if (t >= 1 && !expanding) {
             ++completed;
             reset();
             return;
         }
+        if (expanding)
+            t = 1 - t;
         if (style == 3) {
-            if (!drawFunnel(t)) {
+            lastBandCount = 0;
+            if (!genie::draw(t, anchor, 24.f * GetDpiForWindow(overlay) / 96.f)) {
                 reset();
                 return;
             }
@@ -261,9 +432,22 @@ struct MinimizeMotion {
                 return;
             }
         }
-        if (!frames)
+        if (placeholder && curved) {
+            DWM_THUMBNAIL_PROPERTIES p{};
+            p.dwFlags = DWM_TNP_VISIBLE;
+            DwmUpdateThumbnailProperties(thumb, &p);
+            placeholder = false;
+        }
+        if (!frames && !primed)
             SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         ++frames;
+        if (expanding && t <= 0) {
+            handing = true;
+            released = GetTickCount64() + 32;
+            deadline = released + 220;
+            ShowWindowAsync(source, SW_RESTORE);
+            SetForegroundWindow(source);
+        }
     }
 };

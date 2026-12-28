@@ -8,9 +8,9 @@ public static class TVXDiag {
 '@
 function Read-TaskViewXState{
 $window=[TVXDiag]::FindWindow('TaskViewX.Controller.1','TaskViewX')
-$names="State","Packets","Reports","Batches","Repairs","Resets","MaxQueueMs","GestureFlags","Registered","AxisEvents","ScreenReports","ScreenMulti","ShellRouted","ScreenActive","FocusTimeouts","DesktopTimeouts","LiveRealigns","ShellHidden","ReportAgeMs","MultiAgeMs","AxisAgeMs","BatchesOver250Ms","HiddenStarts","MinimizeStarts","MinimizeCompleted","MinimizeFrames","MinimizeArmed","MinimizeEnabled","MinimizeMatches","GhostOffers","GhostActivations","MinimizeBands"
+$names="State","Packets","Reports","Batches","Repairs","Resets","MaxQueueMs","GestureFlags","Registered","AxisEvents","ScreenReports","ScreenMulti","ShellRouted","ScreenActive","FocusTimeouts","DesktopTimeouts","LiveRealigns","ShellHidden","ReportAgeMs","MultiAgeMs","AxisAgeMs","BatchesOver250Ms","HiddenStarts","MinimizeStarts","MinimizeCompleted","MinimizeFrames","MinimizeArmed","MinimizeEnabled","MinimizeMatches","GhostOffers","GhostActivations","MinimizeBands","IconMapped","RestoreAnimations","FrameGapMs","DockX","DockY","DockTargets","AnimationMs"
 $data=[ordered]@{}
-foreach($i in -1..30){
+foreach($i in -1..37){
 $value=[UIntPtr]::Zero
 $r=[TVXDiag]::SendMessageTimeout($window,(0x807c-[int]($i -lt 0)),[intptr]($i+0),[intptr]::Zero,3,450,[ref]$value)
 $data[$names[$i+1]]=if($r){$value.ToUInt64()}else{-1}

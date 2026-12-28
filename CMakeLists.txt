@@ -7,7 +7,16 @@ link_libraries(user32 shell32 ole32 windowsapp dwmapi hid advapi32)
 add_executable(Probe probe.cpp)
 
 add_executable(Check check.cpp)
+find_program(FXC fxc HINTS "C:/Program Files (x86)/Windows Kits/10/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64" REQUIRED)
+foreach(stage vs ps)
+  add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/genie_${stage}.h"
+    COMMAND "${FXC}" /nologo /O3 /T ${stage}_5_0 /E ${stage} /Vn genie_${stage}
+      /Fh "${CMAKE_CURRENT_BINARY_DIR}/genie_${stage}.h" "${CMAKE_CURRENT_SOURCE_DIR}/genie.hlsl"
+    DEPENDS genie.hlsl VERBATIM)
+endforeach()
+add_library(Genie STATIC genie.cpp "${CMAKE_CURRENT_BINARY_DIR}/genie_vs.h" "${CMAKE_CURRENT_BINARY_DIR}/genie_ps.h")
 add_executable(TaskViewX WIN32 main.cpp taskviewx.rc)
+target_include_directories(Genie PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(TaskViewX PRIVATE d3d11 dcomp d2d1 dxgi dwrite comdlg32 gdi32 windowscodecs propsys)
 set(nu "$ENV{USERPROFILE}/.nuget/packages")
 set(foundation "${nu}/microsoft.windowsappsdk.foundation/1.8.260709000")
@@ -29,5 +38,5 @@ target_include_directories(FluentMotion SYSTEM PRIVATE "${CMAKE_BINARY_DIR}/gene
 target_compile_options(FluentMotion PRIVATE /bigobj)
 target_link_libraries(FluentMotion PUBLIC "${foundation}/lib/native/x64/Microsoft.WindowsAppRuntime.Bootstrap.lib")
 foreach(client TaskViewX MotionTest DesktopClickTest)
-  target_link_libraries(${client} PRIVATE FluentMotion)
+  target_link_libraries(${client} PRIVATE FluentMotion Genie)
 endforeach()
