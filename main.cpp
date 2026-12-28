@@ -166,23 +166,13 @@ bool taskbarPoint(POINT pt) {
 }
 LRESULT CALLBACK mouseHook(int code, WPARAM msg, LPARAM data) {
     static bool caught = false;
-    static DockTarget restoring{}, minimizing{};
+    static DockTarget restoring{};
     static CaptionPress caption{};
     if (code == HC_ACTION && enabled) {
         if (msg == WM_LBUTTONUP && caption.window) {
             auto pt = reinterpret_cast<MSLLHOOKSTRUCT *>(data)->pt;
-            PostMessage(host, finishDockPress, (WPARAM)caption.window, caption.hit(pt));
+            PostMessage(host, finishCaptionPress, (WPARAM)caption.window, caption.hit(pt));
             caption = {};
-            return 1;
-        }
-        if (msg == WM_LBUTTONUP && minimizing.window) {
-            auto target = minimizing;
-            minimizing = {};
-            auto pt = reinterpret_cast<MSLLHOOKSTRUCT *>(data)->pt;
-            bool confirm = target.valid() && PtInRect(&target.button, pt) &&
-                           GetForegroundWindow() == target.window &&
-                           GetAncestor(WindowFromPoint(pt), GA_ROOT) == target.tray;
-            PostMessage(host, finishDockPress, (WPARAM)target.window, confirm);
             return 1;
         }
         if (msg == WM_LBUTTONUP && restoring.window) {
@@ -200,7 +190,6 @@ LRESULT CALLBACK mouseHook(int code, WPARAM msg, LPARAM data) {
         if (msg == WM_LBUTTONDOWN) {
             caught = false;
             restoring = {};
-            minimizing = {};
             caption = {};
             auto list = buttons.load();
             if (list)
@@ -215,7 +204,6 @@ LRESULT CALLBACK mouseHook(int code, WPARAM msg, LPARAM data) {
                     !held(VK_RWIN)) {
                     if (dockLookup(nullptr, pt, restoring))
                         return 1;
-                    DockTarget candidate{};
                     HWND fg = GetForegroundWindow();
                     CaptionPress control{};
                     if (genieClicks && control.identify(fg, pt) &&
@@ -223,14 +211,8 @@ LRESULT CALLBACK mouseHook(int code, WPARAM msg, LPARAM data) {
                         caption = control;
                         return 1;
                     }
-                    if (genieClicks && fg && !IsIconic(fg) && dockLookup(fg, pt, candidate) &&
-                        candidate.single && PtInRect(&candidate.button, pt) &&
-                        GetAncestor(WindowFromPoint(pt), GA_ROOT) == candidate.tray &&
-                        !dockFlyout(candidate) && !IsHungAppWindow(fg) &&
-                        PostMessage(host, beginDockPress, (WPARAM)fg, MAKELPARAM(pt.x, pt.y))) {
-                        minimizing = candidate;
-                        return 1;
-                    }
+                    // Both halves of a minimize click go to Explorer. Only observe the
+                    // press here and wait for the actual iconic transition in tick().
                 }
                 PostMessage(host, minimizePress, 0, MAKELPARAM(pt.x, pt.y));
             }
@@ -571,11 +553,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             }
             return 0;
         }
-        case beginDockPress:
-            if (genieClicks && !v.visible && !menuActive && GetForegroundWindow() == HWND(a))
-                minimizeMotion.prepare(w, {GET_X_LPARAM(b), GET_Y_LPARAM(b)});
-            return 0;
-        case finishDockPress:
+        case finishCaptionPress:
             if (b)
                 minimizeMotion.commitMinimize(HWND(a));
             else if (minimizeMotion.source == HWND(a) && !minimizeMotion.expanding && !minimizeMotion.playing)
@@ -665,6 +643,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 return minimizeMotion.misses;
             case 43:
                 return minimizeMotion.reused;
+            case 44:
+                return genie::lastStatus();
             case 17:
                 return lastReport ? GetTickCount64() - lastReport.load() : 0;
             case 18:

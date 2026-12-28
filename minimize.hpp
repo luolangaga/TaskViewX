@@ -3,8 +3,7 @@
 #include <thread>
 #include "genie.hpp"
 // Only defer verified foreground controls. Client-drawn buttons keep native input.
-constexpr UINT beginDockPress = WM_APP + 157, finishDockPress = WM_APP + 158,
-               beginCaptionPress = WM_APP + 161;
+constexpr UINT finishCaptionPress = WM_APP + 158, beginCaptionPress = WM_APP + 161;
 struct CaptionPress {
     HWND window{};
     DWORD pid{}, tid{};
@@ -62,8 +61,9 @@ struct MinimizeMotion {
     HWND initialFocus{};
     ULONGLONG pendingMinimize{};
     unsigned captures{}, misses{}, reused{};
-    bool fresh{};
+    bool fresh{}, awaitCaptionUp{};
     void commitMinimize(HWND window) {
+        awaitCaptionUp = false;
         if (!window || GetForegroundWindow() != window || IsIconic(window))
             return;
         if (source == window && armed && !playing && sameWindow() && curved) {
@@ -281,6 +281,7 @@ struct MinimizeMotion {
         // The WinUI caption checks the hit window again on release. A visible
         // cross-process overlay can cancel that click even with HTTRANSPARENT.
         fresh = false;
+        awaitCaptionUp = deferredCaption;
         trayPress = fromTray;
         auto m = mi.rcMonitor, work = mi.rcWork;
         OffsetRect(&r, -m.left, -m.top);
@@ -375,6 +376,10 @@ struct MinimizeMotion {
             curved = !horizontal && !reverse && genie::prepare(h, overlay, bounds, origin, open);
             if (!curved)
                 style = 0;
+            else if (!open && genie::ready()) {
+                fresh = true;
+                ++captures;
+            }
         }
         duration = option(L"General", L"MinimizeMs", 320, 120, 750);
         lastBandCount = 0;
@@ -457,15 +462,19 @@ struct MinimizeMotion {
         }
         if (!IsIconic(source)) {
             auto now = GetTickCount64();
-            if (!released && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000))
+            if (!awaitCaptionUp && !released && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000))
                 released = now;
-            if (playing || now >= deadline || (released && now - released > 80))
+            if (playing || now >= deadline || (released && now - released > 250))
                 reset();
             return;
         }
         if (!playing) {
             if (!expanding) {
                 restore();
+                if (fresh) {
+                    genie::remember();
+                    fresh = false;
+                }
                 remember();
             }
             playing = true;
