@@ -640,6 +640,12 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         case FRAME: {
             bool first = !IsWindowVisible(w);
             v.frame();
+            if (v.strip.deleting != GUID_NULL && v.strip.removal >= 1 && v.visible && !v.closing) {
+                auto hr = v.finishRemoval();
+                report(hr);
+                if (v.visible)
+                    reload();
+            }
             if (first && v.visible && shellHidden(w)) {
                 ++hiddenFrames;
                 syncOverlay();
@@ -779,7 +785,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         case WM_MOUSEMOVE: {
             if (!v.visible)
                 return 0;
-            if (v.returning || v.closing || v.launching)
+            if (v.returning || v.closing || v.launching || v.strip.deleting != GUID_NULL)
                 return 0;
             int item = -1, desk = -1;
             float x = float(GET_X_LPARAM(b)), y = float(GET_Y_LPARAM(b));
@@ -796,13 +802,30 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             for (int i = 0; i < int(v.tabs.size()); i++)
                 if (v.tabs[i].has(x, y))
                     desk = i;
-            if (v.switching) {
-                if (msg == WM_LBUTTONUP && desk >= 0 && desk < int(v.tabIds.size())) {
-                    v.clickDesktop(v.tabIds[desk]);
-                    opened = false;
+            if (v.style.showBar() && !v.switching) {
+                auto &bar = v.strip;
+                if (msg == WM_MOUSEMOVE) {
+                    int close =
+                        desk >= 0 && desk < int(v.tabClose.size()) && v.tabClose[desk].has(x, y) ? desk : -1;
+                    if (bar.hot != desk || bar.closeHot != close) {
+                        bar.hot = desk;
+                        bar.closeHot = close;
+                        v.queue();
+                    }
                 }
-                return 0;
+                if (bar.bounds.has(x, y) && desk < 0 && GetCapture() != w) {
+                    if (msg == WM_LBUTTONDOWN) {
+                        int delta = bar.previous.has(x, y) ? -1 : bar.next.has(x, y) ? 1 : 0;
+                        bar.move(float(delta), int(v.tabIds.size()));
+                        v.queue();
+                    }
+                    return 0;
+                }
+                if (desk >= 0)
+                    item = -1;
             }
+            if (v.switching)
+                return 0;
             if (msg == WM_MOUSEMOVE) {
                 if (pressed >= 0 && GetCapture() == w) {
                     v.drag(pressed, x, y, desk);
@@ -842,6 +865,12 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 v.downY = y;
                 pressed = desk >= 0 ? -1 : item;
                 tabDown = desk;
+                v.strip.down = desk >= 0 && desk < int(v.tabIds.size()) ? v.tabIds[desk] : GUID_NULL;
+                v.strip.downClose = desk >= 0 && desk < int(v.tabClose.size()) && v.tabClose[desk].has(x, y);
+                if (desk >= 0) {
+                    v.strip.scroll.target = v.strip.scroll.p;
+                    v.strip.scroll.v = 0;
+                }
                 SetCapture(w);
                 return 0;
             }
@@ -855,6 +884,10 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                         return 0;
                     }
             }
+            if (GetCapture() != w)
+                return 0;
+            GUID downId = v.strip.down;
+            bool downClose = v.strip.downClose;
             int source = pressed, fromDesk = tabDown;
             bool dragged = v.moving >= 0;
             HWND sourceWindow = source >= 0 && source < int(v.shown.size()) ? v.shown[source]->hwnd : nullptr;
@@ -864,13 +897,25 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             pressed = source;
             tabDown = fromDesk;
             int n = int(s.spaces.size());
+            if (desk >= 0 &&
+                (v.tabIds != s.ids || (fromDesk >= 0 && fromDesk < n && downId != v.tabIds[fromDesk]))) {
+                pressed = tabDown = -1;
+                v.queue();
+                return 0;
+            }
+            if (fromDesk >= 0 && fromDesk < n && desk != fromDesk &&
+                (downClose || std::hypot(x - v.downX, y - v.downY) < 6 * v.k)) {
+                pressed = tabDown = -1;
+                return 0;
+            }
             if (dragged && desk < 0) {
                 pressed = tabDown = -1;
                 return 0;
             }
             if (desk >= 0 && desk < n) {
-                if (tabDown == desk && desk < int(v.tabClose.size()) && desk < int(v.tabIds.size()) &&
-                    v.tabClose[desk].has(x, y) && v.tabClose[desk].has(v.downX, v.downY)) {
+                if (downClose && tabDown == desk && desk < int(v.tabClose.size()) &&
+                    desk < int(v.tabIds.size()) && v.tabClose[desk].has(x, y) &&
+                    v.tabClose[desk].has(v.downX, v.downY)) {
                     pressed = tabDown = -1;
                     removeDesktop(v.tabIds[desk]);
                     return 0;
@@ -884,12 +929,12 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                     s.sync();
                     v.queue();
                 } else {
-                    if (desk < int(v.tabIds.size())) {
-                        v.clickDesktop(v.tabIds[desk]);
+                    if (!downClose && tabDown == desk && downId != GUID_NULL) {
+                        v.clickDesktop(downId);
                         opened = false;
                     }
                 }
-            } else if (desk == n && s.m) {
+            } else if (desk == n && s.m && (tabDown == n || dragged)) {
                 com_ptr<Space> space;
                 report(s.m->Create(space.put()));
                 s.sync();
@@ -986,23 +1031,35 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             }
             if (a == 50) {
                 KillTimer(w, 50);
-                if (!v.visible)
+                if (!v.visible && !v.gpu.sleeping) {
+                    if (!v.gpu.reduced)
+                        v.releasePreviews();
+                    SetTimer(w, 52, 26000, nullptr);
+                }
+                return 0;
+            }
+            if (a == 52) {
+                KillTimer(w, 52);
+                if (!v.visible && !gesture.axis && v.gpu.reduced && !v.verifying)
                     v.trimIdle();
                 return 0;
             }
             if (a == 44) {
                 KillTimer(w, 44);
-                if (!v.visible && !v.verifying && !v.prepared && !gesture.axis)
+                if (!v.visible && !v.verifying && !v.prepared && !gesture.axis && !v.gpu.sleeping &&
+                    !v.gpu.reduced)
                     v.warm();
             }
             if (a == 42 && !v.dismiss.hwnd && v.visible && !v.switching && !v.quickActive && !v.returning &&
                 !v.dragging && !GetCapture() && v.progress.target > 0) {
                 auto old = s.names;
+                auto oldIds = s.ids;
                 int cur = s.current;
                 s.sync();
-                if (old != s.names || cur != s.current) {
-                    if (cur != s.current)
+                if (old != s.names || cur != s.current || oldIds != s.ids) {
+                    if (cur != s.current || oldIds != s.ids)
                         reload();
+                    v.strip.reveal(s.current, int(s.ids.size()));
                     v.queue();
                 }
                 for (auto &i : v.items)

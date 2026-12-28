@@ -147,9 +147,12 @@ struct MotionHost {
             SetWindowLongPtr(child, GWL_EXSTYLE,
                              GetWindowLongPtr(child, GWL_EXSTYLE) | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE);
     }
-    void place(float x, float y, float w, float h, float k, UINT accent, float alpha, int ms) {
+    void place(float x, float y, float w, float h, float k, UINT accent, float alpha, int ms, float radius) {
         finishLabels();
         outline.Visibility(Xaml::Visibility::Visible);
+        double r = radius < 0 ? 9.0 : radius;
+        if (outline.CornerRadius().TopLeft != r)
+            outline.CornerRadius({r, r, r, r});
         float3 to{x / k - 1.25f, y / k - 1.25f, 0};
         outline.Width(w / k + 2.5);
         outline.Height(h / k + 2.5);
@@ -182,8 +185,10 @@ struct MotionHost {
                 glide.Begin();
             }
         }
-        if (fresh) {
-            visual.StopAnimation(L"Opacity");
+        if (fresh || radius >= 0) {
+            if (fresh || fading)
+                visual.StopAnimation(L"Opacity");
+            fading = false;
             visual.Opacity(alpha);
         } else if (alpha < 1 && !fading) {
             fade(95);
@@ -248,9 +253,9 @@ void resetMotion(void *handle) noexcept {
     }
 }
 void placeMotion(void *handle, float x, float y, float w, float h, float k, UINT rgb, float alpha, int ms,
-                 int fadeMs) {
+                 int fadeMs, float radius) {
     auto p = static_cast<MotionHost *>(handle);
-    p->place(x, y, w, h, k, rgb, alpha, ms);
+    p->place(x, y, w, h, k, rgb, alpha, ms, radius);
     if (fadeMs)
         p->fade(fadeMs);
 }

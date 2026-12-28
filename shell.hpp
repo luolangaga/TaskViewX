@@ -172,6 +172,9 @@ struct DesktopShell {
         HRESULT result = m->Find(&target, destination.put());
         if (FAILED(result) || !destination)
             return FAILED(result) ? result : E_FAIL;
+        GUID found{};
+        if (FAILED(destination->Id(&found)) || found != target)
+            return E_UNEXPECTED;
         return m->Go(destination.get());
     }
     HRESULT set(int i, const wstring &value, bool wall = false) {

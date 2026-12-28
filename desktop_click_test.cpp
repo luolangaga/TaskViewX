@@ -1,5 +1,6 @@
 // Exercise the shipping window procedure with local window messages. No keyboard hook.
 #include "main.cpp"
+#include <psapi.h>
 int main(int argc, char **argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     winrt::init_apartment(winrt::apartment_type::single_threaded);
@@ -64,6 +65,113 @@ int main(int argc, char **argv) {
         printf("menu id=%d\n", id);
         v.hide();
         return id < 0 ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "overflow") {
+        auto &s = v.shell;
+        auto baseline = s.ids;
+        GUID origin = s.ids[s.current];
+        std::vector<GUID> created;
+        bool ok = true;
+        for (int i = int(baseline.size()); i < 10; ++i) {
+            com_ptr<Space> added;
+            GUID id{};
+            if (FAILED(s.m->Create(added.put())) || !added || FAILED(added->Id(&id)) || id == GUID_NULL ||
+                std::find(baseline.begin(), baseline.end(), id) != baseline.end()) {
+                ok = false;
+                break;
+            }
+            created.push_back(id);
+        }
+        auto settle = [&]() {
+            int frameCount = 0;
+            auto deadline = GetTickCount64() + 4500;
+            while ((v.queued || v.verifying) && GetTickCount64() < deadline) {
+                if (v.queued) {
+                    SendMessage(host, FRAME, 0, 0);
+                    frameCount++;
+                }
+                if (v.verifying)
+                    SendMessage(host, WM_TIMER, 46, 0);
+                Sleep(5);
+            }
+            return v.queued || v.verifying ? -1 : frameCount;
+        };
+        auto openStrip = [&]() {
+            syncOverlay();
+            v.warm();
+            v.open(false, true);
+            v.style.desktop = 1;
+            v.style.speed = 28;
+            v.progress = {1, 0, 1};
+            v.frame();
+            settle();
+        };
+        if (FAILED(s.sync()) || s.ids.size() < 10)
+            ok = false;
+        auto ids = s.ids;
+        for (int dest : {8, 9, 8, 9}) {
+            if (!ok)
+                break;
+            openStrip();
+            auto bar = v.strip.bounds;
+            v.wheel(-20, bar.x + 50, bar.y + 20);
+            settle();
+            float width = v.tabs[0].w;
+            v.wheel(20, bar.x + 50, bar.y + 20);
+            int scrollFrames = settle();
+            auto b = v.tabs.at(dest);
+            if (std::abs(width - 180 * v.k) > 1 || std::abs(b.w - width) > 1 ||
+                v.tabIds.at(dest) != ids[dest]) {
+                ok = false;
+                break;
+            }
+            auto xy = MAKELPARAM(int(b.x + b.w * .5f), int(b.y + b.h * .5f));
+            SendMessage(host, WM_LBUTTONDOWN, MK_LBUTTON, xy);
+            SendMessage(host, WM_LBUTTONUP, 0, xy);
+            bool accepted = v.exitDesktop == ids[dest];
+            int frameCount = settle();
+            Sleep(200);
+            ok = accepted && frameCount > 0 && SUCCEEDED(s.sync()) && s.ids[s.current] == ids[dest] &&
+                 !v.visible;
+            printf("desktop %d actual=%d width=%.1f DIP scroll=%d frameCount=%d ok=%d\n", dest + 1,
+                   s.current + 1, width / v.k, scrollFrames, frameCount, ok);
+        }
+        if (v.visible) {
+            v.desktopGoal = -1;
+            v.exitDesktop = {};
+            v.hide();
+        }
+        v.requestDesktop(origin);
+        settle();
+        if (FAILED(s.sync()) || s.ids[s.current] != origin)
+            ok = false;
+        if (ok && !created.empty()) {
+            openStrip();
+            v.strip.reveal(int(s.ids.size()) - 1, int(s.ids.size()));
+            v.queue();
+            settle();
+            auto last = created.back();
+            v.startRemoval(last);
+            int frameCount = settle();
+            bool removed = SUCCEEDED(s.sync()) && std::find(s.ids.begin(), s.ids.end(), last) == s.ids.end();
+            printf("delete frameCount=%d removed=%d\n", frameCount, removed);
+            ok &= removed && frameCount > 2;
+            v.hide();
+        }
+        for (auto i = created.rbegin(); i != created.rend(); ++i) {
+            if (FAILED(s.sync())) {
+                ok = false;
+                break;
+            }
+            auto from = std::find(s.ids.begin(), s.ids.end(), *i),
+                 to = std::find(s.ids.begin(), s.ids.end(), origin);
+            if (from != s.ids.end() && to != s.ids.end())
+                ok &= SUCCEEDED(
+                    s.m->Remove(s.spaces[from - s.ids.begin()].get(), s.spaces[to - s.ids.begin()].get()));
+        }
+        bool restored = SUCCEEDED(s.sync()) && s.ids == baseline && s.ids[s.current] == origin;
+        printf("created=%zu restored=%d\n", created.size(), restored);
+        return ok && restored ? 0 : 139;
     }
     if (argc == 2 && std::string(argv[1]) == "insert") {
         v.warm();
@@ -154,12 +262,51 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "memory") {
+        auto sample = [&](const char *stage) {
+            auto until = GetTickCount64() + 400;
+            while (GetTickCount64() < until) {
+                MSG m{};
+                while (PeekMessage(&m, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&m);
+                    DispatchMessage(&m);
+                }
+                Sleep(4);
+            }
+            PROCESS_MEMORY_COUNTERS_EX info{};
+            GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&info),
+                                 sizeof info);
+            printf("%s private=%.1f ws=%.1f\n", stage, info.PrivateUsage / 1048576.,
+                   info.WorkingSetSize / 1048576.);
+        };
+        sample("base");
+        v.warm();
+        sample("warm");
+        for (int i = 0; i < 3; i++) {
+            v.open(false, true);
+            v.progress = {1, 0, 1};
+            v.frame();
+            sample("open");
+            v.hide();
+            sample("hide");
+        }
+        KillTimer(host, 44);
+        v.releasePreviews();
+        sample("reduced");
+        v.trimIdle();
+        sample("deep");
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "idle") {
         v.warm();
         for (int i = 0; i < 3; i++) {
-            v.trimIdle();
-            if (!v.gpu.sleeping)
+            if (i == 0)
+                v.releasePreviews();
+            else
+                v.trimIdle();
+            if (i == 0 ? !v.gpu.reduced : !v.gpu.sleeping)
                 return 115;
+            auto start = Clock::now();
             v.quick(0, false);
             v.quickIcons = true;
             v.frame();
@@ -170,7 +317,8 @@ int main(int argc, char **argv) {
                 if (v.iconAt(b.x + b.w / 2, b.y + b.h / 2) != j)
                     return 117;
             }
-            printf("wake=%d icons=%zu\n", i, v.iconSlots.size());
+            printf("wake=%d icons=%zu ms=%.1f\n", i, v.iconSlots.size(),
+                   std::chrono::duration<double, std::milli>(Clock::now() - start).count());
             v.hide();
         }
         v.bindDesktop();
@@ -322,11 +470,23 @@ int main(int argc, char **argv) {
             v.progress = {1, 0, 1};
             v.frame();
             int start = v.selected;
+            auto before = v.selection;
+            if (!v.focus.motion || v.outlined != v.chosen() || before.w <= 0)
+                return 140;
             SendMessage(host, alt ? ALT : NEXT, 1, 0);
             int next = (start + 1) % int(v.shown.size());
             if (v.selected != next)
                 return 91;
             auto expected = v.chosen();
+            v.frame();
+            auto mid = v.selection;
+            for (int i = 0; i < 60 && v.queued; ++i)
+                SendMessage(host, FRAME, 0, 0);
+            auto end = v.selection;
+            auto hit = v.shown[next]->hit;
+            if (v.outlined != expected || !end.has(hit.x + hit.w / 2, hit.y + hit.h / 2) ||
+                (v.style.speed && mid.x == end.x && mid.y == end.y))
+                return 141;
             auto box = v.shown[start]->hit;
             auto xy = MAKELPARAM(int(box.x + box.w / 2), int(box.y + box.h / 2));
             SendMessage(host, WM_MOUSEMOVE, 0, xy);

@@ -7,7 +7,7 @@ bool xamlCaption(void *, LPCWSTR, float, float, float, UINT, float) noexcept;
 HRESULT openMotion(HWND, void **) noexcept;
 void endMotion(void *) noexcept;
 void resetMotion(void *) noexcept;
-void placeMotion(void *, float, float, float, float, float, UINT, float, int, int);
+void placeMotion(void *, float, float, float, float, float, UINT, float, int, int, float);
 #include <commctrl.h>
 #pragma comment(lib, "comctl32.lib")
 struct FocusLayer {
@@ -91,7 +91,7 @@ struct FocusLayer {
             DestroyWindow(window);
         *this = {};
     }
-    void place(HWND owner, GPU &g, Box b, float k, UINT accent, float alpha, int ms = 0, int fade = 0) {
+    void place(HWND owner, GPU &g, Box b, float k, UINT accent, float alpha, int ms = 0, int fade = 0, float radius = -1) {
         using winrt::check_hresult;
         if (bound != g.dc.get()) {
             reset();
@@ -104,7 +104,7 @@ struct FocusLayer {
                          SWP_NOACTIVATE);
         }
         if (motion) {
-            placeMotion(motion, b.x, b.y, b.w, b.h, k, accent, alpha, ms, fade);
+            placeMotion(motion, b.x, b.y, b.w, b.h, k, accent, alpha, ms, fade, radius);
             return;
         }
         float pad = 4 * k;

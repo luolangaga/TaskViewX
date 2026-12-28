@@ -42,13 +42,8 @@ void removeDesktop(GUID target) {
     auto &s = overview.shell;
     if (popup({}, {}, L"删除此桌面并把窗口移至相邻桌面？", true) != 1 || FAILED(s.sync()))
         return;
-    auto it = std::find(s.ids.begin(), s.ids.end(), target);
-    if (it == s.ids.end() || s.ids.size() < 2)
-        return;
-    int index = int(it - s.ids.begin());
-    report(s.m->Remove(s.spaces[index].get(), s.spaces[index ? index - 1 : 1].get()));
-    s.sync();
-    reload();
+    if (s.ids.size() > 1 && std::find(s.ids.begin(), s.ids.end(), target) != s.ids.end())
+        overview.startRemoval(target);
 }
 void context(int desk, int item, int count = 1) {
     auto &v = overview;

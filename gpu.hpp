@@ -34,23 +34,7 @@ struct GPU {
     com_ptr<IDWriteTextLayout> dummy;
     UINT width = 0, height = 0;
     float dpi = 1;
-    bool sleeping = false;
-    void suspend() {
-        if (!swap || sleeping)
-            return;
-        ctx->SetTarget(nullptr);
-        if (SUCCEEDED(swap->ResizeBuffers(0, 2, 2, DXGI_FORMAT_UNKNOWN, 0)))
-            sleeping = true;
-        else
-            bind();
-    }
-    void resume() {
-        if (!sleeping)
-            return;
-        winrt::check_hresult(swap->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0));
-        bind();
-        sleeping = false;
-    }
+    bool sleeping = false, reduced = false;
     void bind() {
         com_ptr<IDXGISurface> surface;
         winrt::check_hresult(swap->GetBuffer(0, IID_PPV_ARGS(surface.put())));
@@ -108,20 +92,38 @@ struct GPU {
         com_ptr<IDWriteInlineObject> ellipsis;
         dw->CreateEllipsisTrimmingSign(font.get(), ellipsis.put());
         font->SetTrimming(&trim, ellipsis.get());
-        ctx->BeginDraw();
-        ctx->Clear(ColorF(0u, 0));
-        finish();
     }
-    std::map<wstring, com_ptr<ID2D1Bitmap>> images;
+    struct CachedPicture {
+        com_ptr<ID2D1Bitmap> bitmap;
+        uint64_t used;
+        bool full;
+    };
+    uint64_t serial = 0;
+    std::map<wstring, CachedPicture> images;
     ID2D1Bitmap *picture(const wstring &path, UINT limit) {
         if (path.size() < 3 || path[1] != L':' || path[2] != L'\\')
             return nullptr;
         wstring key = std::to_wstring(limit) + path;
-        if (images.size() > 24)
-            images.clear();
-        auto [it, fresh] = images.try_emplace(key);
-        if (!fresh)
-            return it->second.get();
+        if (auto it = images.find(key); it != images.end()) {
+            it->second.used = ++serial;
+            return it->second.bitmap.get();
+        }
+        // Keep both sides of a slide alive independently of strip thumbnail churn.
+        bool full = limit > 440;
+        auto oldest = images.end();
+        int count = 0;
+        for (auto it = images.begin(); it != images.end(); ++it) {
+            if (it->second.full != full)
+                continue;
+            ++count;
+            if (oldest == images.end() || it->second.used < oldest->second.used)
+                oldest = it;
+        }
+        if (count >= (full ? 2 : std::max(12, int(width / (180.f * dpi)) + 2)))
+            images.erase(oldest);
+        auto &entry = images[key];
+        entry.used = ++serial;
+        entry.full = full;
         com_ptr<IWICImagingFactory> f;
         com_ptr<IWICBitmapDecoder> decoder;
         com_ptr<IWICBitmapFrameDecode> frame;
@@ -143,8 +145,8 @@ struct GPU {
             FAILED(fmt->Initialize(scaler.get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
                                    nullptr, 0, WICBitmapPaletteTypeCustom)))
             return nullptr;
-        ctx->CreateBitmapFromWicBitmap(fmt.get(), nullptr, it->second.put());
-        return it->second.get();
+        ctx->CreateBitmapFromWicBitmap(fmt.get(), nullptr, entry.bitmap.put());
+        return entry.bitmap.get();
     }
     com_ptr<ID2D1Bitmap> appIcon(HWND window, LPCWSTR path) {
         DWORD_PTR handle = 0;
