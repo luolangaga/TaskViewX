@@ -2,8 +2,55 @@
 #include "minimize_pose.hpp"
 #include <thread>
 #include "genie.hpp"
-// Extended title bars keep their native click. Single-window taskbar restores are deferred until the visual
-// handoff.
+// Only defer verified foreground controls. Client-drawn buttons keep native input.
+constexpr UINT beginDockPress = WM_APP + 157, finishDockPress = WM_APP + 158,
+               beginCaptionPress = WM_APP + 161;
+struct CaptionPress {
+    HWND window{};
+    DWORD pid{}, tid{};
+    RECT frame{}, button{};
+    bool hit(POINT pt) const {
+        RECT now{};
+        DWORD owner{};
+        return window && GetForegroundWindow() == window && GetWindowThreadProcessId(window, &owner) == tid &&
+               owner == pid && GetWindowRect(window, &now) && EqualRect(&frame, &now) &&
+               PtInRect(&button, pt) && GetAncestor(WindowFromPoint(pt), GA_ROOT) == window;
+    }
+    bool identify(HWND h, POINT pt) {
+        if (!h || !GetWindowRect(h, &frame) || !PtInRect(&frame, pt))
+            return false;
+        int dpi = GetDpiForWindow(h);
+        if (!dpi || pt.y - frame.top > MulDiv(64, dpi, 96) || frame.right - pt.x > MulDiv(210, dpi, 96) ||
+            !(GetWindowLong(h, GWL_STYLE) & WS_MINIMIZEBOX) ||
+            GetAncestor(WindowFromPoint(pt), GA_ROOT) != h || IsHungAppWindow(h))
+            return false;
+        tid = GetWindowThreadProcessId(h, &pid);
+        if (!tid || pid == GetCurrentProcessId())
+            return false;
+        // Only verified caption controls. Custom client-area buttons keep native input.
+        TITLEBARINFOEX title{sizeof title};
+        constexpr auto flags = SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT;
+        DWORD_PTR result{};
+        if (!SendMessageTimeout(h, WM_GETTITLEBARINFOEX, 0, reinterpret_cast<LPARAM>(&title), flags, 5,
+                                &result))
+            return false;
+        button = title.rgrect[2];
+        if (result && !IsRectEmpty(&button)) {
+            if ((title.rgstate[2] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_UNAVAILABLE)) ||
+                !PtInRect(&button, pt))
+                return false;
+        } else {
+            if (!SendMessageTimeout(h, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y), flags, 5, &result) ||
+                result != HTMINBUTTON)
+                return false;
+            int tolerance = MulDiv(8, dpi, 96);
+            button = {pt.x - tolerance, pt.y - tolerance, pt.x + tolerance + 1, pt.y + tolerance + 1};
+        }
+        window = h;
+        return true;
+    }
+};
+inline std::atomic<bool> genieClicks{};
 constexpr UINT minimizePress = WM_APP + 151;
 constexpr UINT_PTR minimizeTimer = 152;
 struct MinimizeMotion {
@@ -13,6 +60,18 @@ struct MinimizeMotion {
     SIZE native{};
     bool curved{}, primed{}, placeholder{}, trayPress{};
     HWND initialFocus{};
+    ULONGLONG pendingMinimize{};
+    unsigned captures{}, misses{}, reused{};
+    bool fresh{};
+    void commitMinimize(HWND window) {
+        if (!window || GetForegroundWindow() != window || IsIconic(window))
+            return;
+        if (source == window && armed && !playing && sameWindow() && curved) {
+            pendingMinimize = GetTickCount64() + 110;
+            tick();
+        } else
+            PostMessage(window, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+    }
     bool horizontal{}, reverse{};
     unsigned lastBandCount{};
     RECT bounds{};
@@ -75,6 +134,9 @@ struct MinimizeMotion {
     }
     void reset() {
         stopClock();
+        if (pendingMinimize && sameWindow() && GetForegroundWindow() == source && !IsIconic(source))
+            PostMessage(source, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+        pendingMinimize = 0;
         if (expanding && !handing && sameWindow() && IsIconic(source))
             ShowWindowAsync(source, SW_RESTORE);
 
@@ -82,7 +144,7 @@ struct MinimizeMotion {
         if (owner)
             KillTimer(owner, minimizeTimer);
         if (curved) {
-            genie::clear(playing && !expanding && sameWindow() && IsIconic(source));
+            genie::clear(fresh && !expanding && sameWindow() && IsIconic(source));
             curved = false;
         }
         if (thumb)
@@ -199,7 +261,8 @@ struct MinimizeMotion {
             return false;
         return begin(hostWindow, h, r, target, true);
     }
-    bool begin(HWND hostWindow, HWND h, RECT r, const DockTarget &dock, bool open, bool fromTray = false) {
+    bool begin(HWND hostWindow, HWND h, RECT r, const DockTarget &dock, bool open, bool fromTray = false,
+               bool deferredCaption = false) {
         BOOL effects = TRUE;
         ANIMATIONINFO animation{sizeof animation};
         if (!SystemParametersInfo(SPI_GETCLIENTAREAANIMATION, 0, &effects, 0) || !effects ||
@@ -217,6 +280,7 @@ struct MinimizeMotion {
         reset();
         // The WinUI caption checks the hit window again on release. A visible
         // cross-process overlay can cancel that click even with HTTRANSPARENT.
+        fresh = false;
         trayPress = fromTray;
         auto m = mi.rcMonitor, work = mi.rcWork;
         OffsetRect(&r, -m.left, -m.top);
@@ -284,7 +348,8 @@ struct MinimizeMotion {
         if (!overlay || !tid || FAILED(DwmRegisterThumbnail(overlay, h, &thumb)) ||
             FAILED(DwmQueryThumbnailSourceSize(thumb, &size)) || size.cx < 1 || size.cy < 1 ||
             !SetTimer(owner, minimizeTimer, 10, nullptr) ||
-            (!open && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) || !sameWindow() || !!IsIconic(h) != open ||
+            (!open && !trayPress && !deferredCaption && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) ||
+            !sameWindow() || !!IsIconic(h) != open ||
             FAILED(DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &on, sizeof on))) {
             reset();
             return false;
@@ -338,7 +403,27 @@ struct MinimizeMotion {
             return;
         }
         if (curved && !playing) {
-            if (genie::ready()) {
+            bool got = genie::ready();
+            if (got && !fresh && !expanding) {
+                fresh = true;
+                ++captures;
+            }
+            if (pendingMinimize) {
+                if (GetForegroundWindow() != source || IsIconic(source)) {
+                    pendingMinimize = 0;
+                    reset();
+                    return;
+                }
+                if (!got && GetTickCount64() < pendingMinimize)
+                    return;
+                pendingMinimize = 0;
+                released = GetTickCount64();
+                if (!PostMessage(source, WM_SYSCOMMAND, SC_MINIMIZE, 0)) {
+                    reset();
+                    return;
+                }
+            }
+            if (got) {
                 // Ensure the image is already present before Explorer hides the source.
                 if (trayPress && !primed && !IsIconic(source) && GetForegroundWindow() == source &&
                     genie::draw(0, anchor, 24.f * GetDpiForWindow(overlay) / 96.f)) {
@@ -354,9 +439,14 @@ struct MinimizeMotion {
                     if (now < waitUntil)
                         return;
                 }
-                genie::clear(false);
-                curved = false;
-                style = 0;
+                ++misses;
+                if (genie::reuse())
+                    ++reused;
+                else {
+                    genie::clear(false);
+                    curved = false;
+                    style = 0;
+                }
             }
         }
         const HWND foreground = GetForegroundWindow();

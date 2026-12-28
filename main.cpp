@@ -166,8 +166,25 @@ bool taskbarPoint(POINT pt) {
 }
 LRESULT CALLBACK mouseHook(int code, WPARAM msg, LPARAM data) {
     static bool caught = false;
-    static DockTarget restoring{};
+    static DockTarget restoring{}, minimizing{};
+    static CaptionPress caption{};
     if (code == HC_ACTION && enabled) {
+        if (msg == WM_LBUTTONUP && caption.window) {
+            auto pt = reinterpret_cast<MSLLHOOKSTRUCT *>(data)->pt;
+            PostMessage(host, finishDockPress, (WPARAM)caption.window, caption.hit(pt));
+            caption = {};
+            return 1;
+        }
+        if (msg == WM_LBUTTONUP && minimizing.window) {
+            auto target = minimizing;
+            minimizing = {};
+            auto pt = reinterpret_cast<MSLLHOOKSTRUCT *>(data)->pt;
+            bool confirm = target.valid() && PtInRect(&target.button, pt) &&
+                           GetForegroundWindow() == target.window &&
+                           GetAncestor(WindowFromPoint(pt), GA_ROOT) == target.tray;
+            PostMessage(host, finishDockPress, (WPARAM)target.window, confirm);
+            return 1;
+        }
         if (msg == WM_LBUTTONUP && restoring.window) {
             auto target = restoring;
             restoring = {};
@@ -183,6 +200,8 @@ LRESULT CALLBACK mouseHook(int code, WPARAM msg, LPARAM data) {
         if (msg == WM_LBUTTONDOWN) {
             caught = false;
             restoring = {};
+            minimizing = {};
+            caption = {};
             auto list = buttons.load();
             if (list)
                 for (auto &button : *list)
@@ -193,8 +212,26 @@ LRESULT CALLBACK mouseHook(int code, WPARAM msg, LPARAM data) {
             if (animateMinimize && !opened && !menuActive) {
                 auto pt = reinterpret_cast<MSLLHOOKSTRUCT *>(data)->pt;
                 if (!held(VK_CONTROL) && !held(VK_SHIFT) && !held(VK_MENU) && !held(VK_LWIN) &&
-                    !held(VK_RWIN) && dockLookup(nullptr, pt, restoring))
-                    return 1;
+                    !held(VK_RWIN)) {
+                    if (dockLookup(nullptr, pt, restoring))
+                        return 1;
+                    DockTarget candidate{};
+                    HWND fg = GetForegroundWindow();
+                    CaptionPress control{};
+                    if (genieClicks && control.identify(fg, pt) &&
+                        PostMessage(host, beginCaptionPress, (WPARAM)fg, 0)) {
+                        caption = control;
+                        return 1;
+                    }
+                    if (genieClicks && fg && !IsIconic(fg) && dockLookup(fg, pt, candidate) &&
+                        candidate.single && PtInRect(&candidate.button, pt) &&
+                        GetAncestor(WindowFromPoint(pt), GA_ROOT) == candidate.tray &&
+                        !dockFlyout(candidate) && !IsHungAppWindow(fg) &&
+                        PostMessage(host, beginDockPress, (WPARAM)fg, MAKELPARAM(pt.x, pt.y))) {
+                        minimizing = candidate;
+                        return 1;
+                    }
+                }
                 PostMessage(host, minimizePress, 0, MAKELPARAM(pt.x, pt.y));
             }
             // Leave the original click intact. Explorer owns the target and the foreground.
@@ -522,6 +559,28 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                     SetTimer(w, 155, 350, nullptr);
             }
             return 0;
+        case beginCaptionPress: {
+            HWND h = HWND(a);
+            RECT frame{};
+            if (genieClicks && !v.visible && !menuActive && GetForegroundWindow() == h &&
+                GetWindowRect(h, &frame)) {
+                DockTarget dock{};
+                dockLookup(h, {}, dock);
+                ++minimizeMotion.matches;
+                minimizeMotion.begin(w, h, frame, dock, false, false, true);
+            }
+            return 0;
+        }
+        case beginDockPress:
+            if (genieClicks && !v.visible && !menuActive && GetForegroundWindow() == HWND(a))
+                minimizeMotion.prepare(w, {GET_X_LPARAM(b), GET_Y_LPARAM(b)});
+            return 0;
+        case finishDockPress:
+            if (b)
+                minimizeMotion.commitMinimize(HWND(a));
+            else if (minimizeMotion.source == HWND(a) && !minimizeMotion.expanding && !minimizeMotion.playing)
+                minimizeMotion.reset();
+            return 0;
         case dockRestore: {
             DockTarget target{};
             POINT pt{GET_X_LPARAM(b), GET_Y_LPARAM(b)};
@@ -600,6 +659,12 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 return genie::cacheBytes(false);
             case 40:
                 return genie::cacheBytes(true);
+            case 41:
+                return minimizeMotion.captures;
+            case 42:
+                return minimizeMotion.misses;
+            case 43:
+                return minimizeMotion.reused;
             case 17:
                 return lastReport ? GetTickCount64() - lastReport.load() : 0;
             case 18:
@@ -629,6 +694,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             return 4 | (enabled ? 1 : 0) | (touching ? 2 : 0);
         case CONFIG:
             animateMinimize = !demo && !testing && option(L"General", L"MinimizeMotion", 0);
+            genieClicks = animateMinimize && option(L"General", L"MinimizeStyle", 0, 0, 3) == 3;
             if (dockWake)
                 SetEvent(dockWake);
             if (!animateMinimize) {

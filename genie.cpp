@@ -262,6 +262,19 @@ bool prepare(HWND window, HWND overlay, RECT &box, POINT origin, bool open) try 
     clear(false);
     return false;
 }
+bool reuse() {
+    auto &pic = scene.pic;
+    if (!alive(pic))
+        return false;
+    for (auto &old : cache) {
+        if (old.source == pic.source && old.pid == pic.pid && old.tid == pic.tid) {
+            pic.view = old.view;
+            scene.close();
+            return true;
+        }
+    }
+    return false;
+}
 bool ready() try {
     if (scene.pic.view)
         return true;
