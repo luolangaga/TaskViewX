@@ -1,4 +1,5 @@
 #include "genie.hpp"
+#include <vector>
 #include "minimize_pose.hpp"
 #include <d3d11.h>
 #include <dcomp.h>
@@ -54,7 +55,7 @@ struct Picture {
     DWORD pid{}, tid{};
     RECT box{};
     com_ptr<ID3D11ShaderResourceView> view;
-    ULONGLONG until{};
+    unsigned bytes{};
 };
 struct Scene {
     Picture pic;
@@ -81,8 +82,91 @@ struct Scene {
     }
 };
 static Engine gpu;
-static Picture cache;
 static Scene scene;
+// The host message loop owns the cache and receives out-of-context destroy events.
+static std::vector<Picture> cache;
+static bool alive(const Picture &pic) {
+    DWORD pid{};
+    return pic.source && GetWindowThreadProcessId(pic.source, &pid) == pic.tid && pid == pic.pid;
+}
+void destroyed(HWND window) {
+    std::erase_if(cache, [window](const Picture &pic) { return pic.source == window; });
+    if (scene.pic.source == window)
+        scene.pic.source = nullptr;
+}
+unsigned cachedWindows() { return static_cast<unsigned>(cache.size()); }
+static void prune() {
+    std::erase_if(cache, [](const Picture &pic) { return !alive(pic); });
+}
+unsigned cacheBytes(bool largest) {
+    unsigned bytes = 0;
+    for (auto &entry : cache)
+        bytes = largest ? std::max(bytes, entry.bytes) : bytes + entry.bytes;
+    return bytes;
+}
+// Copy only the lower mip levels into a separate resource. A view of the
+// original mip tail would keep the full-resolution allocation alive.
+static bool compact(Picture &pic, unsigned limit) try {
+    com_ptr<ID3D11Resource> src;
+    pic.view->GetResource(src.put());
+    D3D11_TEXTURE2D_DESC d{};
+    src.as<ID3D11Texture2D>()->GetDesc(&d);
+    UINT first = 0;
+    for (;;) {
+        uint64_t bytes = 0, aligned = 0;
+        for (UINT i = 0; i < d.MipLevels; ++i) {
+            uint64_t row = 4ull * std::max(1u, d.Width >> i), rows = std::max(1u, d.Height >> i);
+            bytes += row * rows;
+            aligned += ((row + 255) & ~255ull) * rows;
+        }
+        if (((aligned + 65535) & ~65535ull) <= limit) {
+            pic.bytes = unsigned(bytes);
+            break;
+        }
+        if (d.MipLevels <= 1)
+            return false;
+        ++first;
+        --d.MipLevels;
+        d.Width = std::max(1u, d.Width / 2);
+        d.Height = std::max(1u, d.Height / 2);
+    }
+    if (!first)
+        return true;
+    d.MiscFlags = 0;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    com_ptr<ID3D11Texture2D> reduced;
+    check_hresult(gpu.device->CreateTexture2D(&d, nullptr, reduced.put()));
+    for (UINT i = 0; i < d.MipLevels; ++i)
+        gpu.ctx->CopySubresourceRegion(reduced.get(), i, 0, 0, 0, src.get(), first + i, nullptr);
+    com_ptr<ID3D11ShaderResourceView> view;
+    check_hresult(gpu.device->CreateShaderResourceView(reduced.get(), nullptr, view.put()));
+    pic.view = std::move(view);
+    return true;
+} catch (...) {
+    return false;
+}
+static void retain(Picture &pic) {
+    constexpr unsigned perWindow = 2'000'000, total = 32'000'000;
+    if (!compact(pic, perWindow))
+        return;
+    auto old = std::find_if(cache.begin(), cache.end(),
+                            [&](const Picture &entry) { return entry.source == pic.source; });
+    if (old != cache.end())
+        *old = std::move(pic);
+    else {
+        try {
+            cache.push_back(std::move(pic));
+        } catch (const std::bad_alloc &) {
+            return;
+        }
+    }
+    while (cacheBytes(false) > total) {
+        auto largest = std::max_element(cache.begin(), cache.end(),
+                                        [](const Picture &a, const Picture &b) { return a.bytes < b.bytes; });
+        if (!compact(*largest, largest->bytes - 1))
+            break;
+    }
+}
 void warm() {
     if (gpu.constants)
         return;
@@ -101,16 +185,10 @@ void shutdown() {
     cache = {};
     gpu = {};
 }
-void expire() {
-    if (GetTickCount64() >= cache.until)
-        cache = {};
-}
 void clear(bool remember) {
     scene.close();
-    if (remember && scene.pic.view) {
-        cache = std::move(scene.pic);
-        cache.until = GetTickCount64() + 30000;
-    }
+    if (remember && scene.pic.view && alive(scene.pic))
+        retain(scene.pic);
     if (scene.chain && gpu.ctx)
         gpu.ctx->ClearState();
     scene = {};
@@ -120,17 +198,23 @@ void clear(bool remember) {
     }
 }
 bool prepare(HWND window, HWND overlay, RECT &box, POINT origin, bool open) try {
-    expire();
+    prune();
+    if (!gpu.constants)
+        warm();
     DWORD pid{};
     auto tid = GetWindowThreadProcessId(window, &pid);
     if (!tid || !gpu.constants)
         return false;
     auto &pic = scene.pic;
     if (open) {
-        if (!cache.view || cache.source != window || cache.pid != pid || cache.tid != tid ||
-            !EqualRect(&cache.box, &box))
+        auto saved = std::find_if(cache.begin(), cache.end(), [&](const Picture &entry) {
+            return entry.source == window && entry.pid == pid && entry.tid == tid;
+        });
+        if (saved == cache.end())
             return false;
-        pic = std::move(cache);
+        // Hold a reference during playback, including when a restore is interrupted.
+        pic = *saved;
+        pic.box = box;
     } else {
         RECT frame{};
         if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof frame)))

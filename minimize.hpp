@@ -83,7 +83,6 @@ struct MinimizeMotion {
             KillTimer(owner, minimizeTimer);
         if (curved) {
             genie::clear(playing && !expanding && sameWindow() && IsIconic(source));
-            SetTimer(owner, 159, 30500, nullptr);
             curved = false;
         }
         if (thumb)
@@ -176,8 +175,6 @@ struct MinimizeMotion {
             !GetMonitorInfo(MonitorFromWindow(source, MONITOR_DEFAULTTONEAREST), &mi))
             return;
         std::erase_if(saved, [&](auto &entry) { return entry.window == source || !IsWindow(entry.window); });
-        if (saved.size() >= 96)
-            saved.erase(saved.begin());
         RECT r = bounds;
         OffsetRect(&r, origin.x, origin.y);
         saved.push_back({source, pid, tid, r, mi.rcWork, placement.rcNormalPosition});

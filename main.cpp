@@ -43,9 +43,14 @@ int frames = 0, valid = 0, nativeEvents = 0;
 std::vector<double> samples, touchSamples;
 Clock::time_point latestTouch;
 bool touchPending = false;
-void CALLBACK changes(HWINEVENTHOOK, DWORD event, HWND h, LONG id, LONG, DWORD, DWORD) {
+void CALLBACK changes(HWINEVENTHOOK, DWORD event, HWND h, LONG id, LONG child, DWORD, DWORD) {
     if (!h || h == host || id != OBJID_WINDOW)
         return;
+    if (event == EVENT_OBJECT_DESTROY) {
+        if (child == CHILDID_SELF)
+            genie::destroyed(h);
+        return;
+    }
     if (event == EVENT_SYSTEM_MINIMIZESTART) {
         if (minimizeMotion.armed && h == minimizeMotion.source)
             PostMessage(host, WM_TIMER, minimizeTimer, 0);
@@ -589,6 +594,12 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             }
             case 37:
                 return minimizeMotion.lastMs;
+            case 38:
+                return genie::cachedWindows();
+            case 39:
+                return genie::cacheBytes(false);
+            case 40:
+                return genie::cacheBytes(true);
             case 17:
                 return lastReport ? GetTickCount64() - lastReport.load() : 0;
             case 18:
@@ -1094,11 +1105,6 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             taskButtons.refresh();
             return 0;
         case WM_TIMER:
-            if (a == 159) {
-                KillTimer(w, 159);
-                genie::expire();
-                return 0;
-            }
             if (a == 160) {
                 KillTimer(w, 160);
                 if (animateMinimize)
@@ -1327,7 +1333,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int) {
                                           changes, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     auto fg = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, changes, 0, 0,
                               WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    auto objects = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, nullptr, changes, 0, 0,
+    auto objects = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, nullptr, changes, 0, 0,
                                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     std::thread thread, receiver;
     if (!demo || trial) {
