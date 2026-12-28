@@ -213,6 +213,13 @@ struct Settings : ApplicationT<Settings, Markup::IXamlMetadataProvider> {
                     page();
                 });
                 row(root, t(L"快捷键接管", L"Shortcuts"), actions);
+                ToggleSwitch minimize;
+                minimize.IsOn(option(L"General", L"MinimizeMotion", 0) != 0);
+                minimize.Toggled([](auto const &sender, auto const &) {
+                    save(L"General", L"MinimizeMotion", sender.template as<ToggleSwitch>().IsOn());
+                    notify();
+                });
+                row(p, t(L"标题栏最小化动画", L"Title bar minimize animation"), minimize);
                 ToggleSwitch boot;
                 auto key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
                 boot.IsOn(!RegGetValue(HKEY_CURRENT_USER, key, L"TaskViewX", RRF_RT_REG_SZ, nullptr, nullptr,

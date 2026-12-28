@@ -1,5 +1,11 @@
 # TaskViewX 0.11 兼容性报告
 
+## 标题栏最小化（开发版）
+
+Build 26300，原生 Win32 测试窗口。跨进程 WM_NCHITTEST 在本机将部分最大化区域报告为最小化，实际点击收到 HTMAXBUTTON。改用 WM_GETTITLEBARINFOEX 的最小化按钮矩形。正常点击和短按均收到 SC_MINIMIZE，IsIconic 为真，两次均提交 16 次缩略图更新。正常点击时测试窗口纯色区下缘采样从 y=1087 经 1143、1241、1479 移至 1591，随后消失。移出按钮松开未最小化，点击最大化收到 SC_MAXIMIZE，两者均未触发动画。没有测量显示帧率或覆盖所有应用类型。
+
+本机 DwmGetWindowAttribute 读取 DWMWA_TRANSITIONS_FORCEDISABLED 返回 E_INVALIDARG，跨进程设置和解除均返回 S_OK。读取失败时按默认开启过渡处理。仅在按钮按下且缩略图注册成功后修改单个窗口，最小化、取消、超时或正常退出时解除。不能保证异常退出时还原。可用 input-status.ps1 检查 MinimizeStarts、MinimizeCompleted、MinimizeFrames 和 MinimizeArmed。
+
 ## 本轮本机验证
 
 ### 桌面栏与选中描边

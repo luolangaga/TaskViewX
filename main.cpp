@@ -17,6 +17,9 @@
 #include <TraceLoggingProvider.h>
 TRACELOGGING_DEFINE_PROVIDER(provider, "TaskViewX",
                              (0xa7a16184, 0x384a, 0x4521, 0xa1, 0x8d, 0x55, 0x66, 0xa3, 0xbc, 0x21, 0x05));
+#include "minimize.hpp"
+MinimizeMotion minimizeMotion;
+std::atomic<bool> animateMinimize{};
 Overview overview;
 Pad pad, screenPad;
 HWND screenWindow{};
@@ -41,6 +44,11 @@ bool touchPending = false;
 void CALLBACK changes(HWINEVENTHOOK, DWORD event, HWND h, LONG id, LONG, DWORD, DWORD) {
     if (!h || h == host || id != OBJID_WINDOW)
         return;
+    if (event == EVENT_SYSTEM_MINIMIZESTART) {
+        if (minimizeMotion.armed && h == minimizeMotion.source)
+            PostMessage(host, WM_TIMER, minimizeTimer, 0);
+        return;
+    }
     if (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_OBJECT_SHOW) {
         wchar_t cls[128]{};
         GetClassName(h, cls, 128);
@@ -163,6 +171,10 @@ LRESULT CALLBACK mouseHook(int code, WPARAM msg, LPARAM data) {
                         caught = true;
                         return 1;
                     }
+            if (animateMinimize && !opened && !menuActive) {
+                auto pt = reinterpret_cast<MSLLHOOKSTRUCT *>(data)->pt;
+                PostMessage(host, minimizePress, 0, MAKELPARAM(pt.x, pt.y));
+            }
             // Leave the original click intact. Explorer owns the target and the foreground.
             if (opened || IsWindowVisible(host))
                 if (taskbarPoint(((MSLLHOOKSTRUCT *)data)->pt))
@@ -469,6 +481,10 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                            (msg == WM_TIMER && (a == 42 || a == 44 || a == 50 || a == 81))))
             return 0;
         switch (msg) {
+        case minimizePress:
+            if (animateMinimize && !v.visible && !menuActive)
+                minimizeMotion.prepare(w, {GET_X_LPARAM(b), GET_Y_LPARAM(b)});
+            return 0;
         case WM_APP + 124:
             switch (a) {
             case 0:
@@ -493,6 +509,14 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 return screenMulti.load();
             case 11:
                 return shellRouted;
+            case 22:
+                return minimizeMotion.starts;
+            case 23:
+                return minimizeMotion.completed;
+            case 24:
+                return minimizeMotion.frames;
+            case 25:
+                return minimizeMotion.armed;
             case 17:
                 return lastReport ? GetTickCount64() - lastReport.load() : 0;
             case 18:
@@ -521,6 +545,9 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         case controllerStatus:
             return 4 | (enabled ? 1 : 0) | (touching ? 2 : 0);
         case CONFIG:
+            animateMinimize = !demo && !testing && option(L"General", L"MinimizeMotion", 0);
+            if (!animateMinimize)
+                minimizeMotion.reset();
             if (!v.visible) {
                 v.prepared = false;
                 SetTimer(w, 44, 80, nullptr);
@@ -990,6 +1017,13 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             taskButtons.refresh();
             return 0;
         case WM_TIMER:
+            if (a == minimizeTimer) {
+                if (v.visible || menuActive)
+                    minimizeMotion.reset();
+                else
+                    minimizeMotion.tick();
+                return 0;
+            }
             if (a == 48) {
                 v.checkDismissal();
                 opened = v.visible && !v.closing && !v.launching && !v.returning;
@@ -1190,6 +1224,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int) {
     } catch (...) {
         return 3;
     }
+    auto minimizeEvents = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZESTART, nullptr,
+                                        changes, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     auto fg = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, changes, 0, 0,
                               WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     auto objects = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, nullptr, changes, 0, 0,
@@ -1270,6 +1306,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int) {
         PostThreadMessage(GetThreadId(thread.native_handle()), WM_QUIT, 0, 0);
         thread.join();
     }
+    minimizeMotion.reset();
+    if (minimizeEvents)
+        UnhookWinEvent(minimizeEvents);
     UnhookWinEvent(fg);
     UnhookWinEvent(objects);
     stopTouch();
