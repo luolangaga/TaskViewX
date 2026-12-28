@@ -1,5 +1,6 @@
 #include "config.hpp"
 #include "minimize_pose.hpp"
+#include <winrt/Microsoft.UI.Xaml.Shapes.h>
 #include <shellapi.h>
 #include <vector>
 #include <shlwapi.h>

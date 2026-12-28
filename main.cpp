@@ -546,6 +546,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 return recovery.offers;
             case 29:
                 return recovery.activations;
+            case 30:
+                return minimizeMotion.lastBandCount;
             case 17:
                 return lastReport ? GetTickCount64() - lastReport.load() : 0;
             case 18:

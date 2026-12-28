@@ -26,7 +26,19 @@ int main(int argc, char **argv) {
         if (prev.opacity || (style != 2 && (prev.x != 1 || prev.y != 1)))
             return 42;
     }
-    puts("Three minimize styles, 101 positions each PASS");
+    puts("Sweep, zoom and fade, 101 positions each PASS");
+    for (int step = 0; step <= 100; step++) {
+        Funnel f(step / 100.f);
+        if (f.bottom < f.top || f.opacity < 0 || f.opacity > 1)
+            return 43;
+        for (int i = 0; i < 100; i++) {
+            float a = i / 100.f, b = (i + 1) / 100.f;
+            if (f.pinch(a) > f.pinch(b) || f.edge(a, 100, 500, 800) > f.edge(b, 100, 500, 800) ||
+                f.edge(a, 700, 200, 0) < f.edge(b, 700, 200, 0))
+                return 44;
+        }
+    }
+    puts("Genie edges and pinch PASS");
     VerticalMotion mode;
     if (mode.swipe(.1f, false) || mode.swipe(.2f, false) != 1 || mode.swipe(.8f, false) ||
         mode.swipe(-.4f, false) || mode.swipe(0, true) || mode.swipe(-.3f, false) != -1)

@@ -8,6 +8,10 @@ struct MinimizeMotion {
     HWND owner{}, source{}, overlay{};
     DWORD pid{}, tid{};
     HTHUMBNAIL thumb{};
+    SIZE native{};
+    std::vector<HTHUMBNAIL> bands;
+    bool horizontal{}, reverse{};
+    unsigned lastBandCount{};
     RECT bounds{};
     POINT anchor{};
     ULONGLONG deadline{}, released{};
@@ -30,6 +34,9 @@ struct MinimizeMotion {
         restore();
         if (owner)
             KillTimer(owner, minimizeTimer);
+        for (auto band : bands)
+            DwmUnregisterThumbnail(band);
+        bands.clear();
         if (thumb)
             DwmUnregisterThumbnail(thumb);
         if (overlay)
@@ -115,6 +122,8 @@ struct MinimizeMotion {
             anchor.x = (work.left > m.left ? work.left : work.right) - m.left;
             anchor.y = (work.top + work.bottom) / 2 - m.top;
         }
+        horizontal = work.left > m.left || work.right < m.right;
+        reverse = horizontal ? work.left > m.left : work.top > m.top;
         WNDCLASS cls{};
         cls.hInstance = GetModuleHandle(nullptr);
         cls.lpfnWndProc = layer;
@@ -138,10 +147,62 @@ struct MinimizeMotion {
             reset();
             return;
         }
-        style = option(L"General", L"MinimizeStyle", 0, 0, 2);
+        style = option(L"General", L"MinimizeStyle", 0, 0, 3);
+        native = size;
+        if (style == 3) {
+            int length = horizontal ? size.cx : size.cy;
+            int count = std::min(length, std::clamp(length / 5, 96, 192));
+            for (int i = 1; i < count; ++i) {
+                HTHUMBNAIL band{};
+                if (FAILED(DwmRegisterThumbnail(overlay, h, &band)))
+                    break;
+                bands.push_back(band);
+            }
+            if (bands.size() < 8)
+                style = 0;
+        }
         duration = option(L"General", L"MinimizeMs", 320, 120, 750);
         armed = true;
         deadline = GetTickCount64() + 1500;
+    }
+    bool drawFunnel(float time) {
+        Funnel f(time);
+        int count = int(bands.size()) + 1;
+        lastBandCount = count;
+        float nearEdge = float(horizontal ? bounds.right : bounds.bottom);
+        float farEdge = float(horizontal ? bounds.left : bounds.top);
+        if (reverse)
+            std::swap(nearEdge, farEdge);
+        float end = float(horizontal ? anchor.x : anchor.y);
+        float lo = float(horizontal ? bounds.top : bounds.left),
+              hi = float(horizontal ? bounds.bottom : bounds.right);
+        float target = float(horizontal ? anchor.y : anchor.x);
+        float throat = std::min(24.f * (GetDpiForWindow(overlay) / 96.f), (hi - lo) * .08f);
+        int length = horizontal ? native.cx : native.cy;
+        LONG prev = lround(f.edge(0, farEdge, nearEdge, end));
+        for (int i = 0; i < count; ++i) {
+            int j = reverse ? count - i - 1 : i;
+            int a = MulDiv(j, length, count), b = MulDiv(j + 1, length, count);
+            LONG next = lround(f.edge(float(i + 1) / count, farEdge, nearEdge, end));
+            float pinch = f.pinch((i + .5f) / count);
+            LONG left = lround(std::lerp(lo, target - throat, pinch));
+            LONG right = lround(std::lerp(hi, target + throat, pinch));
+            LONG top = std::min(prev, next), bottom = std::max(prev, next);
+            prev = next;
+            DWM_THUMBNAIL_PROPERTIES p{};
+            p.dwFlags = DWM_TNP_VISIBLE;
+            if (bottom > top && right > left && f.opacity > 0) {
+                p.dwFlags |= DWM_TNP_RECTSOURCE | DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY;
+                p.rcSource = horizontal ? RECT{a, 0, b, native.cy} : RECT{0, a, native.cx, b};
+                p.rcDestination =
+                    horizontal ? RECT{top, left, bottom, right} : RECT{left, top, right, bottom};
+                p.fVisible = TRUE;
+                p.opacity = BYTE(f.opacity * 255);
+            }
+            if (FAILED(DwmUpdateThumbnailProperties(i ? bands[i - 1] : thumb, &p)))
+                return false;
+        }
+        return true;
     }
     void tick() {
         if (!sameWindow()) {
@@ -169,27 +230,36 @@ struct MinimizeMotion {
             reset();
             return;
         }
-        auto pose = minimizePose(style, t);
-        float scale = pose.scale;
-        float x = std::lerp((bounds.left + bounds.right) * .5f, float(anchor.x), pose.x);
-        float y = std::lerp((bounds.top + bounds.bottom) * .5f, float(anchor.y), pose.y);
-        if (style == 0) {
-            // A centred source needs a visible arc even directly above the destination.
-            float dx = float(anchor.x) - (bounds.left + bounds.right) * .5f;
-            float dy = float(anchor.y) - (bounds.top + bounds.bottom) * .5f;
-            float bend = 16 * t * t * (1 - t) * (1 - t);
-            if (std::abs(dx) < std::abs(dy) * .25f)
-                x += dy * .11f * bend;
-        }
-        float w = (bounds.right - bounds.left) * .5f * scale, h = (bounds.bottom - bounds.top) * .5f * scale;
-        DWM_THUMBNAIL_PROPERTIES p{};
-        p.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY;
-        p.rcDestination = {LONG(x - w), LONG(y - h), LONG(x + w), LONG(y + h)};
-        p.opacity = BYTE(255 * pose.opacity);
-        p.fVisible = TRUE;
-        if (FAILED(DwmUpdateThumbnailProperties(thumb, &p))) {
-            reset();
-            return;
+        if (style == 3) {
+            if (!drawFunnel(t)) {
+                reset();
+                return;
+            }
+        } else {
+            lastBandCount = 1;
+            auto pose = minimizePose(style, t);
+            float scale = pose.scale;
+            float x = std::lerp((bounds.left + bounds.right) * .5f, float(anchor.x), pose.x);
+            float y = std::lerp((bounds.top + bounds.bottom) * .5f, float(anchor.y), pose.y);
+            if (style == 0) {
+                // A centred source needs a visible arc even directly above the destination.
+                float dx = float(anchor.x) - (bounds.left + bounds.right) * .5f;
+                float dy = float(anchor.y) - (bounds.top + bounds.bottom) * .5f;
+                float bend = 16 * t * t * (1 - t) * (1 - t);
+                if (std::abs(dx) < std::abs(dy) * .25f)
+                    x += dy * .11f * bend;
+            }
+            float w = (bounds.right - bounds.left) * .5f * scale,
+                  h = (bounds.bottom - bounds.top) * .5f * scale;
+            DWM_THUMBNAIL_PROPERTIES p{};
+            p.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY;
+            p.rcDestination = {LONG(x - w), LONG(y - h), LONG(x + w), LONG(y + h)};
+            p.opacity = BYTE(255 * pose.opacity);
+            p.fVisible = TRUE;
+            if (FAILED(DwmUpdateThumbnailProperties(thumb, &p))) {
+                reset();
+                return;
+            }
         }
         if (!frames)
             SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0,
