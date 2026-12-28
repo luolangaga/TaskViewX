@@ -22,6 +22,31 @@ inline std::atomic<std::shared_ptr<DockSnapshot>> dockSnapshot;
 inline std::atomic<bool> animateMinimize{};
 inline HANDLE dockWake{};
 inline constexpr UINT dockRestore = WM_APP + 156;
+// Explorer owns an open hover flyout. Consuming its click leaves the old
+// thumbnail crop on screen while the source changes from iconic to restored.
+inline bool dockFlyout(const DockTarget &button) {
+    auto p = button.center();
+    auto bar = button.bar;
+    MONITORINFO mi{sizeof mi};
+    if (!GetMonitorInfo(MonitorFromWindow(button.tray, MONITOR_DEFAULTTONEAREST), &mi))
+        return true;
+    auto m = mi.rcMonitor;
+    int inset = MulDiv(42, GetDpiForWindow(button.tray), 96);
+    if (bar.right - bar.left > bar.bottom - bar.top)
+        p.y = p.y < (m.top + m.bottom) / 2 ? bar.bottom + inset : bar.top - inset;
+    else
+        p.x = p.x < (m.left + m.right) / 2 ? bar.right + inset : bar.left - inset;
+    HWND flyout = GetAncestor(WindowFromPoint(p), GA_ROOT);
+    wchar_t cls[96]{};
+    if (!flyout || !GetClassName(flyout, cls, 96))
+        return false;
+    if (wcscmp(cls, L"XamlExplorerHostIslandWindow") && wcscmp(cls, L"TaskListThumbnailWnd"))
+        return false;
+    DWORD shell{}, pid{};
+    GetWindowThreadProcessId(button.tray, &shell);
+    GetWindowThreadProcessId(flyout, &pid);
+    return shell && shell == pid;
+}
 inline bool dockLookup(HWND h, POINT pt, DockTarget &out) {
     auto list = dockSnapshot.load();
     if (!list || GetTickCount64() - list->stamp > 3400)
@@ -37,7 +62,7 @@ inline bool dockLookup(HWND h, POINT pt, DockTarget &out) {
         DWORD cloak{};
         if (!h && (FAILED(DwmGetWindowAttribute(t.window, DWMWA_CLOAKED, &cloak, sizeof cloak)) || cloak))
             continue;
-        if (!h && GetAncestor(WindowFromPoint(pt), GA_ROOT) != t.tray)
+        if (!h && (GetAncestor(WindowFromPoint(pt), GA_ROOT) != t.tray || dockFlyout(t)))
             continue;
         out = t;
         return true;

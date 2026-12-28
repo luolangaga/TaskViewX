@@ -11,7 +11,7 @@ struct MinimizeMotion {
     DWORD pid{}, tid{};
     HTHUMBNAIL thumb{};
     SIZE native{};
-    bool curved{}, primed{}, placeholder{};
+    bool curved{}, primed{}, placeholder{}, trayPress{};
     HWND initialFocus{};
     bool horizontal{}, reverse{};
     unsigned lastBandCount{};
@@ -110,8 +110,10 @@ struct MinimizeMotion {
         if (fg && dockLookup(fg, pt, button) && button.single && PtInRect(&button.button, pt) &&
             GetAncestor(WindowFromPoint(pt), GA_ROOT) == button.tray && !IsIconic(fg) &&
             !IsHungAppWindow(fg) && GetWindowRect(fg, &active)) {
+            if (dockFlyout(button))
+                return;
             ++matches;
-            begin(hostWindow, fg, active, button, false);
+            begin(hostWindow, fg, active, button, false, true);
             return;
         }
         HWND h = GetAncestor(WindowFromPoint(pt), GA_ROOT);
@@ -200,7 +202,7 @@ struct MinimizeMotion {
             return false;
         return begin(hostWindow, h, r, target, true);
     }
-    bool begin(HWND hostWindow, HWND h, RECT r, const DockTarget &dock, bool open) {
+    bool begin(HWND hostWindow, HWND h, RECT r, const DockTarget &dock, bool open, bool fromTray = false) {
         BOOL effects = TRUE;
         ANIMATIONINFO animation{sizeof animation};
         if (!SystemParametersInfo(SPI_GETCLIENTAREAANIMATION, 0, &effects, 0) || !effects ||
@@ -216,6 +218,9 @@ struct MinimizeMotion {
         if (!GetMonitorInfo(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi))
             return false;
         reset();
+        // The WinUI caption checks the hit window again on release. A visible
+        // cross-process overlay can cancel that click even with HTTRANSPARENT.
+        trayPress = fromTray;
         auto m = mi.rcMonitor, work = mi.rcWork;
         OffsetRect(&r, -m.left, -m.top);
         bounds = r;
@@ -289,7 +294,7 @@ struct MinimizeMotion {
         }
         style = option(L"General", L"MinimizeStyle", 0, 0, 3);
         native = size;
-        if (!open && style == 3 && !horizontal && !reverse && GetForegroundWindow() == source) {
+        if (trayPress && style == 3 && !horizontal && !reverse && GetForegroundWindow() == source) {
             DWM_THUMBNAIL_PROPERTIES p{};
             p.dwFlags = DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION;
             RECT frame{};
@@ -338,7 +343,7 @@ struct MinimizeMotion {
         if (curved && !playing) {
             if (genie::ready()) {
                 // Ensure the image is already present before Explorer hides the source.
-                if (!primed && !expanding && !IsIconic(source) && GetForegroundWindow() == source &&
+                if (trayPress && !primed && !IsIconic(source) && GetForegroundWindow() == source &&
                     genie::draw(0, anchor, 24.f * GetDpiForWindow(overlay) / 96.f)) {
                     primed = SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0,
                                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);

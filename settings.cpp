@@ -472,7 +472,17 @@ struct Settings : ApplicationT<Settings, Markup::IXamlMetadataProvider> {
             p.Children().Append(reset);
         }
         ScrollViewer sv;
-        sv.Content(root);
+        sv.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+        if (guide) {
+            sv.Content(root);
+        } else {
+            // Let the presenter take the full viewport. Center only the bounded column.
+            Grid viewport;
+            viewport.HorizontalAlignment(HorizontalAlignment::Stretch);
+            root.HorizontalAlignment(HorizontalAlignment::Stretch);
+            viewport.Children().Append(root);
+            sv.Content(viewport);
+        }
         sv.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
         if (guide) {
             sv.MaxHeight(std::clamp(chrome.ActualHeight() - 230., 180., 540.));
@@ -486,6 +496,7 @@ struct Settings : ApplicationT<Settings, Markup::IXamlMetadataProvider> {
     void shell() {
         nav = NavigationView();
         nav.IsSettingsVisible(false);
+        nav.HorizontalContentAlignment(HorizontalAlignment::Stretch);
         nav.IsBackButtonVisible(NavigationViewBackButtonVisible::Collapsed);
         chrome = Grid();
         RowDefinition barRow, bodyRow;
