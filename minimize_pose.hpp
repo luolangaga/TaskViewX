@@ -1,17 +1,9 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
-struct MinimizePose {
-    float x, y, scale, opacity;
-};
-inline MinimizePose minimizePose(int style, float t) {
-    t = std::clamp(t, 0.f, 1.f);
-    float u = t * t * (3 - 2 * t);
-    if (style == 2)
-        return {0, 0, 1 - .135f * u, 1 - u};
-    float x = style == 1 ? u : 1 - (1 - t) * (1 - t) * (1 - t);
-    return {x, u, 1 - .957f * u, std::min(1.f, (1 - t) * 3.5f)};
-}
+// Keep the persisted Genie ID so old profiles and shared settings remain compatible.
+inline constexpr int genieStyle = 3;
+constexpr bool useGenie(bool enabled, int style) { return enabled && style == genieStyle; }
 // v runs from the trailing edge to the edge nearest the taskbar. Both edges
 // use the same monotone mapping so adjacent strips share a rounded boundary.
 struct Funnel {

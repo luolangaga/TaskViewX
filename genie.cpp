@@ -1,5 +1,7 @@
 #include "genie.hpp"
 #include <vector>
+#include <memory>
+#include <atomic>
 #include "minimize_pose.hpp"
 #include <d3d11.h>
 #include <dcomp.h>
@@ -66,18 +68,42 @@ unsigned lastStatus() { return status; }
 static Scene scene;
 // The host message loop owns the cache and receives out-of-context destroy events.
 static std::vector<Picture> cache;
+// Do not touch graphics resources on the mouse hook thread.
+struct Key {
+    HWND window;
+    DWORD pid, tid;
+};
+static std::atomic<std::shared_ptr<const std::vector<Key>>> indexSnapshot;
+static void publish() noexcept {
+    try {
+        auto keys = std::make_shared<std::vector<Key>>();
+        for (auto &p : cache)
+            keys->push_back({p.source, p.pid, p.tid});
+        indexSnapshot.store(keys);
+    } catch (...) {
+        indexSnapshot.store(nullptr);
+    }
+}
+bool cached(HWND window, DWORD pid, DWORD tid) {
+    auto keys = indexSnapshot.load();
+    return keys && std::any_of(keys->begin(), keys->end(), [&](const Key &key) {
+               return key.window == window && key.pid == pid && key.tid == tid;
+           });
+}
 static bool alive(const Picture &pic) {
     DWORD pid{};
     return pic.source && GetWindowThreadProcessId(pic.source, &pid) == pic.tid && pid == pic.pid;
 }
 void destroyed(HWND window) {
-    std::erase_if(cache, [window](const Picture &pic) { return pic.source == window; });
+    if (std::erase_if(cache, [window](const Picture &pic) { return pic.source == window; }))
+        publish();
     if (scene.pic.source == window)
         scene.pic.source = nullptr;
 }
 unsigned cachedWindows() { return static_cast<unsigned>(cache.size()); }
 static void prune() {
-    std::erase_if(cache, [](const Picture &pic) { return !alive(pic); });
+    if (std::erase_if(cache, [](const Picture &pic) { return !alive(pic); }))
+        publish();
 }
 unsigned cacheBytes(bool largest) {
     unsigned bytes = 0;
@@ -141,6 +167,7 @@ static void retain(Picture &pic) {
             return;
         }
     }
+    publish();
     while (cacheBytes(false) > total) {
         auto largest = std::max_element(cache.begin(), cache.end(),
                                         [](const Picture &a, const Picture &b) { return a.bytes < b.bytes; });
@@ -160,6 +187,7 @@ void warm() {
 void shutdown() {
     clear(false);
     cache = {};
+    indexSnapshot.store(nullptr);
     gpu = {};
 }
 void clear(bool remember) {
@@ -172,6 +200,7 @@ void clear(bool remember) {
     if (gpu.device && FAILED(gpu.device->GetDeviceRemovedReason())) {
         gpu = {};
         cache = {};
+        indexSnapshot.store(nullptr);
     }
 }
 bool prepare(HWND window, HWND overlay, RECT &box, POINT origin, bool open) try {
@@ -251,19 +280,6 @@ bool prepare(HWND window, HWND overlay, RECT &box, POINT origin, bool open) try 
     return true;
 } catch (...) {
     clear(false);
-    return false;
-}
-bool reuse() {
-    auto &pic = scene.pic;
-    if (!alive(pic))
-        return false;
-    for (auto &old : cache) {
-        if (old.source == pic.source && old.pid == pic.pid && old.tid == pic.tid) {
-            pic.view = old.view;
-            scene.close();
-            return true;
-        }
-    }
     return false;
 }
 // Reject occluded sources and protected content. Never retain an output frame.

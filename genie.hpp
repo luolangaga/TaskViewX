@@ -6,7 +6,7 @@ bool prepare(HWND window, HWND overlay, RECT &box, POINT origin, bool open);
 bool ready();
 void remember();
 unsigned lastStatus();
-bool reuse();
+bool cached(HWND window, DWORD pid, DWORD tid);
 bool draw(float progress, POINT target, float radius);
 void clear(bool remember);
 void destroyed(HWND window);

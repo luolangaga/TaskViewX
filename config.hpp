@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include "minimize_pose.hpp"
 #include <string>
 #include <algorithm>
 #include <shlobj.h>
@@ -14,6 +15,10 @@ inline wstring folder() {
 inline const wstring ini = folder() + L"\\profiles.ini";
 inline int option(LPCWSTR section, LPCWSTR key, int def, int lo = 0, int hi = 1) {
     return std::clamp(int(GetPrivateProfileInt(section, key, def, ini.c_str())), lo, hi);
+}
+inline bool genieEnabled() {
+    return useGenie(option(L"General", L"MinimizeMotion", 0) != 0,
+                    GetPrivateProfileInt(L"General", L"MinimizeStyle", 0, ini.c_str()));
 }
 inline void save(LPCWSTR section, LPCWSTR key, int val) {
     WritePrivateProfileString(section, key, std::to_wstring(val).c_str(), ini.c_str());

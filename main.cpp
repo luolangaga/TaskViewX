@@ -202,12 +202,15 @@ LRESULT CALLBACK mouseHook(int code, WPARAM msg, LPARAM data) {
                 auto pt = reinterpret_cast<MSLLHOOKSTRUCT *>(data)->pt;
                 if (!held(VK_CONTROL) && !held(VK_SHIFT) && !held(VK_MENU) && !held(VK_LWIN) &&
                     !held(VK_RWIN)) {
-                    if (dockLookup(nullptr, pt, restoring))
+                    DockTarget candidate{};
+                    if (dockLookup(nullptr, pt, candidate) &&
+                        genie::cached(candidate.window, candidate.pid, candidate.tid)) {
+                        restoring = candidate;
                         return 1;
+                    }
                     HWND fg = GetForegroundWindow();
                     CaptionPress control{};
-                    if (genieClicks && control.identify(fg, pt) &&
-                        PostMessage(host, beginCaptionPress, (WPARAM)fg, 0)) {
+                    if (control.identify(fg, pt) && PostMessage(host, beginCaptionPress, (WPARAM)fg, 0)) {
                         caption = control;
                         return 1;
                     }
@@ -544,7 +547,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         case beginCaptionPress: {
             HWND h = HWND(a);
             RECT frame{};
-            if (genieClicks && !v.visible && !menuActive && GetForegroundWindow() == h &&
+            if (animateMinimize && !v.visible && !menuActive && GetForegroundWindow() == h &&
                 GetWindowRect(h, &frame)) {
                 DockTarget dock{};
                 dockLookup(h, {}, dock);
@@ -673,8 +676,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         case controllerStatus:
             return 4 | (enabled ? 1 : 0) | (touching ? 2 : 0);
         case CONFIG:
-            animateMinimize = !demo && !testing && option(L"General", L"MinimizeMotion", 0);
-            genieClicks = animateMinimize && option(L"General", L"MinimizeStyle", 0, 0, 3) == 3;
+            animateMinimize = !demo && !testing && genieEnabled();
             if (dockWake)
                 SetEvent(dockWake);
             if (!animateMinimize) {

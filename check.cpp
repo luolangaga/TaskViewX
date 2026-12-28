@@ -11,22 +11,10 @@ int main(int argc, char **argv) {
             auto hr = c->Read(i, &v);
             printf("setting %d hr=%08lx value=%lu\n", i, hr, v);
         }
-    for (int style = 0; style < 3; ++style) {
-        auto prev = minimizePose(style, 0);
-        if (prev.x || prev.y || prev.scale != 1 || prev.opacity != 1)
+    for (int id = -1; id <= 4; ++id)
+        if (useGenie(false, id) || useGenie(true, id) != (id == 3))
             return 40;
-        for (int i = 1; i <= 100; ++i) {
-            auto pose = minimizePose(style, i / 100.f);
-            if (pose.x < prev.x || pose.y < prev.y || pose.scale > prev.scale || pose.scale <= 0 ||
-                pose.opacity > prev.opacity || pose.opacity < 0 || (style == 2 && (pose.x || pose.y)) ||
-                (style == 1 && pose.x != pose.y) || (style == 0 && i == 50 && pose.x <= pose.y))
-                return 41;
-            prev = pose;
-        }
-        if (prev.opacity || (style != 2 && (prev.x != 1 || prev.y != 1)))
-            return 42;
-    }
-    puts("Sweep, zoom and fade, 101 positions each PASS");
+    puts("Windows default and legacy profile mapping PASS");
     for (int step = 0; step <= 100; step++) {
         Funnel f(step / 100.f);
         if (f.bottom < f.top || f.opacity < 0 || f.opacity > 1)

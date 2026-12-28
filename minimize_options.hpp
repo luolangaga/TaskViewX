@@ -1,11 +1,22 @@
 void minimizeOptions(StackPanel const &p) {
     ComboBox styles;
     styles.Width(225);
-    for (auto name : {t(L"弧线收拢", L"Curved sweep"), t(L"直线缩放", L"Straight zoom"),
-                      t(L"原地淡出", L"Fade in place"), t(L"神奇效果 · macOS", L"Genie · macOS")})
-        styles.Items().Append(box_value(hstring(name)));
-    styles.SelectedIndex(option(L"General", L"MinimizeStyle", 0, 0, 3));
-    row(p, t(L"最小化样式", L"Minimize style"), styles);
+    styles.Items().Append(box_value(hstring(t(L"Windows 默认", L"Windows default"))));
+    styles.Items().Append(box_value(hstring(t(L"macOS 神奇效果", L"macOS Genie"))));
+    styles.SelectedIndex(genieEnabled() ? 1 : 0);
+    row(p, t(L"最小化与还原动画", L"Minimize and restore"), styles);
+    styles.SelectionChanged([this](auto const &sender, auto const &) {
+        int i = sender.template as<ComboBox>().SelectedIndex();
+        if (i < 0)
+            return;
+        save(L"General", L"MinimizeStyle", i ? genieStyle : 0);
+        save(L"General", L"MinimizeMotion", i);
+        notify();
+        if (!guide)
+            page();
+    });
+    if (guide || !genieEnabled())
+        return;
     slider(p, t(L"最小化时长（毫秒）", L"Minimize duration (ms)"), L"MinimizeMs", 320, 120, 750, true);
     auto controls = line();
     auto scene =
@@ -18,22 +29,17 @@ void minimizeOptions(StackPanel const &p) {
         </Canvas>)")
             .as<Canvas>();
     auto sample = scene.Children().GetAt(0).as<Border>();
-    auto motion = Media::CompositeTransform();
-    motion.CenterX(36);
-    motion.CenterY(24);
-    sample.RenderTransform(motion);
     controls.Children().Append(scene);
     Shapes::Polygon funnel;
     funnel.Fill(sample.Background());
     scene.Children().Append(funnel);
-    auto play = [sample, motion, funnel] {
-        int style = option(L"General", L"MinimizeStyle", 0, 0, 3);
+    auto play = [sample, funnel] {
         int ms = option(L"General", L"MinimizeMs", 320, 120, 750);
         DispatcherTimer timer;
         timer.Interval(10ms);
         auto stamp = GetTickCount64();
         sample.Tag(box_value(stamp));
-        timer.Tick([sample, motion, funnel, stamp, style, ms](auto const &sender, auto const &) {
+        timer.Tick([sample, funnel, stamp, ms](auto const &sender, auto const &) {
             auto run = sender.template as<DispatcherTimer>();
             auto age = GetTickCount64() - stamp;
             if (!sample.IsLoaded() || unbox_value<uint64_t>(sample.Tag()) != stamp) {
@@ -45,7 +51,7 @@ void minimizeOptions(StackPanel const &p) {
                 run.Stop();
                 t = 0;
             }
-            if (style == 3 && t > 0) {
+            if (t > 0) {
                 Funnel f(t);
                 Media::PointCollection points;
                 for (int i = 0; i <= 49; ++i) {
@@ -61,23 +67,10 @@ void minimizeOptions(StackPanel const &p) {
                 return;
             }
             funnel.Opacity(0);
-            auto pose = minimizePose(style, t);
-            motion.TranslateX(34 * pose.x);
-            motion.TranslateY(35 * pose.y);
-            motion.ScaleX(pose.scale);
-            motion.ScaleY(pose.scale);
-            sample.Opacity(pose.opacity);
+            sample.Opacity(1);
         });
         timer.Start();
     };
-    styles.SelectionChanged([play](auto const &sender, auto const &) {
-        int i = sender.template as<ComboBox>().SelectedIndex();
-        if (i < 0)
-            return;
-        save(L"General", L"MinimizeStyle", i);
-        notify();
-        play();
-    });
     button(controls, t(L"预览", L"Preview"), play);
     row(p, t(L"动画预览", L"Animation preview"), controls);
 }

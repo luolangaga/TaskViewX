@@ -49,15 +49,12 @@ struct CaptionPress {
         return true;
     }
 };
-inline std::atomic<bool> genieClicks{};
 constexpr UINT minimizePress = WM_APP + 151;
 constexpr UINT_PTR minimizeTimer = 152;
 struct MinimizeMotion {
     HWND owner{}, source{}, overlay{};
     DWORD pid{}, tid{};
-    HTHUMBNAIL thumb{};
-    SIZE native{};
-    bool curved{}, primed{}, placeholder{}, trayPress{};
+    bool curved{}, primed{}, trayPress{};
     HWND initialFocus{};
     ULONGLONG pendingMinimize{};
     unsigned captures{}, misses{}, reused{};
@@ -66,7 +63,7 @@ struct MinimizeMotion {
         awaitCaptionUp = false;
         if (!window || GetForegroundWindow() != window || IsIconic(window))
             return;
-        if (source == window && armed && !playing && sameWindow() && curved) {
+        if (source == window && !playing && sameWindow() && curved) {
             pendingMinimize = GetTickCount64() + 110;
             tick();
         } else
@@ -76,7 +73,7 @@ struct MinimizeMotion {
     unsigned lastBandCount{};
     RECT bounds{};
     POINT anchor{}, origin{};
-    ULONGLONG deadline{}, released{}, waitUntil{};
+    ULONGLONG deadline{}, released{};
     Clock::time_point start{};
     bool armed{}, playing{}, expanding{}, handing{}, mapped{};
     unsigned expansions{}, maxGap{}, lastMs{}, lastX{}, lastY{};
@@ -119,7 +116,7 @@ struct MinimizeMotion {
             stopClock();
         }
     }
-    int style{}, duration{};
+    int duration{};
     unsigned starts{}, completed{}, frames{}, matches{};
     bool sameWindow() const {
         DWORD current{};
@@ -147,13 +144,10 @@ struct MinimizeMotion {
             genie::clear(fresh && !expanding && sameWindow() && IsIconic(source));
             curved = false;
         }
-        if (thumb)
-            DwmUnregisterThumbnail(thumb);
         if (overlay)
             DestroyWindow(overlay);
-        placeholder = primed = expanding = handing = false;
+        primed = expanding = handing = false;
         owner = source = overlay = nullptr;
-        thumb = nullptr;
         playing = false;
         released = 0;
     }
@@ -344,53 +338,49 @@ struct MinimizeMotion {
         owner = hostWindow;
         source = h;
         tid = GetWindowThreadProcessId(h, &pid);
-        SIZE size{};
-        BOOL on = TRUE;
-        if (!overlay || !tid || FAILED(DwmRegisterThumbnail(overlay, h, &thumb)) ||
-            FAILED(DwmQueryThumbnailSourceSize(thumb, &size)) || size.cx < 1 || size.cy < 1 ||
-            !SetTimer(owner, minimizeTimer, 10, nullptr) ||
+        if (!overlay || !tid || horizontal || reverse || !SetTimer(owner, minimizeTimer, 10, nullptr) ||
             (!open && !trayPress && !deferredCaption && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) ||
-            !sameWindow() || !!IsIconic(h) != open ||
-            FAILED(DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &on, sizeof on))) {
+            !sameWindow() || !!IsIconic(h) != open || !genie::prepare(h, overlay, bounds, origin, open)) {
             reset();
             return false;
         }
-        style = option(L"General", L"MinimizeStyle", 0, 0, 3);
-        native = size;
-        if (trayPress && style == 3 && !horizontal && !reverse && GetForegroundWindow() == source) {
-            DWM_THUMBNAIL_PROPERTIES p{};
-            p.dwFlags = DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION;
-            RECT frame{};
-            if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof frame))) {
-                OffsetRect(&frame, -origin.x, -origin.y);
-                p.rcDestination = frame;
-            } else
-                p.rcDestination = bounds;
-            p.fVisible = TRUE;
-            if (SUCCEEDED(DwmUpdateThumbnailProperties(thumb, &p))) {
-                placeholder = SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0,
-                                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            }
-        }
-        if (style == 3) {
-            curved = !horizontal && !reverse && genie::prepare(h, overlay, bounds, origin, open);
-            if (!curved)
-                style = 0;
-            else if (!open && genie::ready()) {
-                fresh = true;
-                ++captures;
-            }
-        }
+        curved = true;
         duration = option(L"General", L"MinimizeMs", 320, 120, 750);
         lastBandCount = 0;
-        armed = true;
         deadline = GetTickCount64() + 1500;
-        waitUntil = 0;
         initialFocus = GetForegroundWindow();
         expanding = open;
         if (open) {
+            if (!armWithFrame(true)) {
+                reset();
+                return false;
+            }
             ++expansions;
             tick();
+        } else {
+            armWithFrame(false);
+        }
+        return true;
+    }
+    // Leave DWM untouched until both the image and the first rendered frame exist.
+    bool armWithFrame(bool open) {
+        if (armed)
+            return true;
+        if (!sameWindow() || !!IsIconic(source) != open || !genie::ready() ||
+            !genie::draw(open ? 1.f : 0.f, anchor, 24.f * GetDpiForWindow(overlay) / 96.f))
+            return false;
+        if (!open && IsIconic(source))
+            return false;
+        BOOL on = TRUE;
+        if (FAILED(DwmSetWindowAttribute(source, DWMWA_TRANSITIONS_FORCEDISABLED, &on, sizeof on)))
+            return false;
+        armed = true;
+        if (!open) {
+            fresh = true;
+            ++captures;
+            if (trayPress && GetForegroundWindow() == source)
+                primed = SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0,
+                                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
         return true;
     }
@@ -407,12 +397,8 @@ struct MinimizeMotion {
             }
             return;
         }
-        if (curved && !playing) {
-            bool got = genie::ready();
-            if (got && !fresh && !expanding) {
-                fresh = true;
-                ++captures;
-            }
+        if (!playing && !expanding) {
+            bool got = armWithFrame(false);
             if (pendingMinimize) {
                 if (GetForegroundWindow() != source || IsIconic(source)) {
                     pendingMinimize = 0;
@@ -423,35 +409,22 @@ struct MinimizeMotion {
                     return;
                 pendingMinimize = 0;
                 released = GetTickCount64();
+                if (!got) {
+                    ++misses;
+                    HWND target = source;
+                    reset();
+                    PostMessage(target, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+                    return;
+                }
                 if (!PostMessage(source, WM_SYSCOMMAND, SC_MINIMIZE, 0)) {
                     reset();
                     return;
                 }
             }
-            if (got) {
-                // Ensure the image is already present before Explorer hides the source.
-                if (trayPress && !primed && !IsIconic(source) && GetForegroundWindow() == source &&
-                    genie::draw(0, anchor, 24.f * GetDpiForWindow(overlay) / 96.f)) {
-                    primed = SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0,
-                                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                }
-            } else if (IsIconic(source)) {
-                // Keep the full DWM image in place during a cold first capture.
-                if (placeholder && !expanding) {
-                    auto now = GetTickCount64();
-                    if (!waitUntil)
-                        waitUntil = now + 40;
-                    if (now < waitUntil)
-                        return;
-                }
+            if (!got && IsIconic(source)) {
                 ++misses;
-                if (genie::reuse())
-                    ++reused;
-                else {
-                    genie::clear(false);
-                    curved = false;
-                    style = 0;
-                }
+                reset();
+                return;
             }
         }
         const HWND foreground = GetForegroundWindow();
@@ -501,43 +474,9 @@ struct MinimizeMotion {
         }
         if (expanding)
             t = 1 - t;
-        if (style == 3) {
-            lastBandCount = 0;
-            if (!genie::draw(t, anchor, 24.f * GetDpiForWindow(overlay) / 96.f)) {
-                reset();
-                return;
-            }
-        } else {
-            lastBandCount = 1;
-            auto pose = minimizePose(style, t);
-            float scale = pose.scale;
-            float x = std::lerp((bounds.left + bounds.right) * .5f, float(anchor.x), pose.x);
-            float y = std::lerp((bounds.top + bounds.bottom) * .5f, float(anchor.y), pose.y);
-            if (style == 0) {
-                // A centred source needs a visible arc even directly above the destination.
-                float dx = float(anchor.x) - (bounds.left + bounds.right) * .5f;
-                float dy = float(anchor.y) - (bounds.top + bounds.bottom) * .5f;
-                float bend = 16 * t * t * (1 - t) * (1 - t);
-                if (std::abs(dx) < std::abs(dy) * .25f)
-                    x += dy * .11f * bend;
-            }
-            float w = (bounds.right - bounds.left) * .5f * scale,
-                  h = (bounds.bottom - bounds.top) * .5f * scale;
-            DWM_THUMBNAIL_PROPERTIES p{};
-            p.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY;
-            p.rcDestination = {LONG(x - w), LONG(y - h), LONG(x + w), LONG(y + h)};
-            p.opacity = BYTE(255 * pose.opacity);
-            p.fVisible = TRUE;
-            if (FAILED(DwmUpdateThumbnailProperties(thumb, &p))) {
-                reset();
-                return;
-            }
-        }
-        if (placeholder && curved) {
-            DWM_THUMBNAIL_PROPERTIES p{};
-            p.dwFlags = DWM_TNP_VISIBLE;
-            DwmUpdateThumbnailProperties(thumb, &p);
-            placeholder = false;
+        if (!genie::draw(t, anchor, 24.f * GetDpiForWindow(overlay) / 96.f)) {
+            reset();
+            return;
         }
         if (!frames && !primed)
             SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0,
