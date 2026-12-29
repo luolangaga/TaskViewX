@@ -117,7 +117,7 @@ inline std::optional<Release> latest(std::wstring_view json, Source source, bool
             bool pre = obj.GetNamedBoolean(L"prerelease");
             if (source == Source::GitCode && obj.HasKey(L"release_status")) {
                 auto status = obj.GetNamedString(L"release_status");
-                if (status != L"latest" && status != L"pre") continue;
+                if (status != L"latest" && status != L"pre" && status != L"none") continue;
                 pre = pre || status == L"pre";
             }
             auto tag = std::wstring(obj.GetNamedString(L"tag_name"));

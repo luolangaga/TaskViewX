@@ -27,6 +27,8 @@ int main(int argc, char**) {
     const auto draft = one(L"v9.0.0", L"TaskViewX-9.0.0-x64.exe", LR"("prerelease":false,"draft":true)");
     const auto noInstaller = one(L"v8.0.0", L"TaskViewX-8.0.0-source.zip", stable);
     const auto gitPre = one(L"v0.13.0", L"TaskViewX-0.13.0-preview-x64.exe", LR"("prerelease":false,"release_status":"pre")");
+    const auto gitOrdinary = one(L"v0.12.0", L"TaskViewX-0.12.0-x64.exe", LR"("prerelease":false,"release_status":"none")");
+    const auto gitOrdinaryPreview = one(L"v0.13.0", L"TaskViewX-0.13.0-preview-x64.exe", LR"("prerelease":true,"release_status":"none")");
     const auto gitDraft = one(L"v8.0.0", L"TaskViewX-8.0.0-x64.exe", LR"("prerelease":false,"release_status":"draft")");
     auto arr = [](std::wstring const& s) { return L"[" + s + L"]"; };
     auto pick = latest(arr(equal + L"," + newer + L"," + draft + L"," + noInstaller), Source::GitHub, true);
@@ -34,6 +36,8 @@ int main(int argc, char**) {
     pick = latest(arr(stableSame + L"," + newer), Source::GitHub, false);
     test(pick && pick->tag == L"v0.12.0", "stable ignores preview");
     test(!latest(arr(gitDraft), Source::GitCode, true), "GitCode draft ignored");
+    test(latest(arr(gitOrdinary), Source::GitCode, false).has_value(), "GitCode non-promoted stable release");
+    test(latest(arr(gitOrdinaryPreview), Source::GitCode, true).has_value() && !latest(arr(gitOrdinaryPreview), Source::GitCode, false), "GitCode non-promoted preview respects channel");
     test(latest(arr(gitPre), Source::GitCode, true).has_value(), "GitCode preview status");
     test(!latest(L"<html>failure</html>", Source::GitCode, true), "invalid JSON ignored");
     auto current = ver(L"0.12.0", true);
