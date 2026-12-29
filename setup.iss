@@ -2,8 +2,8 @@
 [Setup]
 AppId=TaskViewX.Preview.01
 AppName=TaskViewX
-AppVersion=0.12.0
-AppVerName=TaskViewX 0.12 Preview
+AppVersion=0.12.1
+AppVerName=TaskViewX 0.12.1 Preview
 DefaultDirName={localappdata}\Programs\TaskViewX
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
@@ -13,7 +13,7 @@ DisableProgramGroupPage=yes
 DisableDirPage=yes
 DisableWelcomePage=yes
 OutputDir=dist
-OutputBaseFilename=TaskViewX-0.12.0-preview-x64
+OutputBaseFilename=TaskViewX-0.12.1-preview-x64
 Compression=lzma2/fast
 SolidCompression=no
 WizardStyle=modern
