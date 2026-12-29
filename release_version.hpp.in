@@ -1,0 +1,5 @@
+#pragma once
+namespace tvxupdate {
+inline constexpr wchar_t currentTag[] = L"@TASKVIEWX_VERSION@";
+inline constexpr bool currentPreview = @TASKVIEWX_PREVIEW@;
+}

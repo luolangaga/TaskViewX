@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "update.hpp"
 #include "minimize_pose.hpp"
 #include <winrt/Microsoft.UI.Xaml.Shapes.h>
 #include <shellapi.h>
@@ -158,7 +159,88 @@ struct Settings : ApplicationT<Settings, Markup::IXamlMetadataProvider> {
 #include "minimize_options.hpp"
 #include "layout_picker.hpp"
 #include "guide.hpp"
+    bool checkingUpdate = false;
+    std::optional<tvxupdate::Result> updateResult;
+    Button checkButton{nullptr}, releaseButton{nullptr};
+    InfoBar updateInfo{nullptr};
+    void showUpdateStatus() {
+        if (!updateInfo) return;
+        checkButton.IsEnabled(!checkingUpdate);
+        releaseButton.Visibility(Visibility::Collapsed);
+        updateInfo.IsOpen(checkingUpdate || updateResult.has_value());
+        updateInfo.IsClosable(false);
+        if (checkingUpdate) {
+            updateInfo.Severity(InfoBarSeverity::Informational);
+            updateInfo.Message(t(L"\u6b63\u5728\u68c0\u67e5\u66f4\u65b0\u2026", L"Checking for updates\u2026"));
+            return;
+        }
+        if (!updateResult) return;
+        auto const& r = *updateResult;
+        if (r.status == tvxupdate::Result::Status::Unavailable) {
+            updateInfo.Severity(InfoBarSeverity::Warning);
+            updateInfo.Message(t(L"\u4e24\u4e2a\u53d1\u5e03\u6e90\u5747\u65e0\u6cd5\u83b7\u53d6\u6709\u6548\u7248\u672c\u4fe1\u606f\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5\u3002",
+                                 L"Could not obtain release information from either source. Try again later."));
+            return;
+        }
+        std::wstring source = r.source == tvxupdate::Source::GitCode ? L"GitCode" : L"GitHub";
+        std::wstring message;
+        if (r.status == tvxupdate::Result::Status::Available) {
+            updateInfo.Severity(InfoBarSeverity::Success);
+            message = t(L"\u53d1\u73b0\u65b0\u7248\u672c\uff1a", L"New version: ");
+            message += r.tag + L" (" + source + L"). ";
+            message += t(L"\u8bf7\u5728\u53d1\u5e03\u9875\u624b\u52a8\u4e0b\u8f7d\u5e76\u9a8c\u8bc1\u3002", L"Download and verify manually on the release page.");
+            releaseButton.Visibility(Visibility::Visible);
+        } else {
+            updateInfo.Severity(InfoBarSeverity::Informational);
+            message = t(L"\u5f53\u524d\u7248\u672c\u5df2\u662f\u6b64\u53d1\u5e03\u6e90\u7684\u6700\u65b0\u53ef\u7528\u7248\u672c\u3002\u6765\u6e90\uff1a",
+                        L"No newer compatible version found. Source: ");
+            message += source;
+        }
+        updateInfo.Message(message);
+    }
+    fire_and_forget checkUpdates() {
+        auto lifetime = get_strong();
+        checkingUpdate = true;
+        showUpdateStatus();
+        apartment_context ui;
+        co_await resume_background();
+        tvxupdate::Result result;
+        try {
+            result = tvxupdate::check();
+        } catch (...) {
+        }
+        try {
+            co_await ui;
+            checkingUpdate = false;
+            updateResult = std::move(result);
+            showUpdateStatus();
+        } catch (...) {
+            // Dispatcher has already shut down; no UI remains to update.
+        }
+    }
+    void updates(StackPanel const& p) {
+        group(t(L"\u8f6f\u4ef6\u66f4\u65b0", L"Updates"));
+        auto actions = line();
+        checkButton = button(actions, t(L"\u68c0\u67e5\u66f4\u65b0", L"Check for updates"), [this] {
+            if (!checkingUpdate) checkUpdates();
+        });
+        releaseButton = button(actions, t(L"\u67e5\u770b\u53d1\u5e03\u9875", L"View releases"), [this] {
+            if (updateResult && updateResult->status == tvxupdate::Result::Status::Available)
+                ShellExecute(nullptr, L"open", tvxupdate::releasePage(updateResult->source), nullptr, nullptr, SW_SHOWNORMAL);
+        });
+        std::wstring label = t(L"\u5f53\u524d\u7248\u672c\uff1a", L"Current version: ");
+        label += tvxupdate::currentTag;
+        if (tvxupdate::currentPreview) label += t(L"\uff08\u9884\u89c8\u7248\uff09", L" (Preview)");
+        row(p, label.c_str(), actions);
+        updateInfo = InfoBar();
+        p.Children().Append(updateInfo);
+        showUpdateStatus();
+    }
+
     void page() {
+        updateInfo = nullptr;
+        checkButton = nullptr;
+        releaseButton = nullptr;
         stopPolling();
         illustrations.clear();
         entries.clear();
@@ -204,6 +286,7 @@ struct Settings : ApplicationT<Settings, Markup::IXamlMetadataProvider> {
                 button(setup, t(L"打开设置向导", L"Open setup guide"), [this] { showGuide(); });
                 row(root, t(L"首次使用引导", L"Getting started"), setup);
             }
+            if (!guide) updates(root);
             if (!guide || step == 5) {
                 group(t(L"系统集成", L"System integration"));
                 auto actions = line();

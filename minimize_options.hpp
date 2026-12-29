@@ -2,7 +2,7 @@ void minimizeOptions(StackPanel const &p) {
     ComboBox styles;
     styles.Width(225);
     styles.Items().Append(box_value(hstring(t(L"Windows 默认", L"Windows default"))));
-    styles.Items().Append(box_value(hstring(t(L"macOS 神奇效果", L"macOS Genie"))));
+    styles.Items().Append(box_value(hstring(t(L"macOS \u795e\u706f\u6548\u679c\uff08\u5b9e\u9a8c\u6027\uff09", L"macOS Genie (Experimental)"))));
     styles.SelectedIndex(genieEnabled() ? 1 : 0);
     row(p, t(L"最小化与还原动画", L"Minimize and restore"), styles);
     styles.SelectionChanged([this](auto const &sender, auto const &) {
@@ -18,6 +18,11 @@ void minimizeOptions(StackPanel const &p) {
     if (guide || !genieEnabled())
         return;
     slider(p, t(L"最小化时长（毫秒）", L"Minimize duration (ms)"), L"MinimizeMs", 320, 120, 750, true);
+    auto warning = text(t(L"\u5b9e\u9a8c\u6027\u6548\u679c\uff1a\u90e8\u5206\u7a97\u53e3\u53ef\u80fd\u4f7f\u7528 Windows \u539f\u751f\u8fc7\u6e21\u3002\u5982\u51fa\u73b0\u95ee\u9898\uff0c\u8bf7\u5207\u56de Windows \u9ed8\u8ba4\u3002",
+                          L"Experimental: some windows use native Windows transitions. Switch to Windows default if issues occur."), 12);
+    warning.Margin({4, 5, 0, 5});
+    warning.Opacity(.75);
+    p.Children().Append(warning);
     auto controls = line();
     auto scene =
         Markup::XamlReader::Load(

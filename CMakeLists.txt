@@ -21,9 +21,19 @@ target_link_libraries(TaskViewX PRIVATE d3d11 dcomp d2d1 dxgi dwrite comdlg32 gd
 set(nu "$ENV{USERPROFILE}/.nuget/packages")
 set(foundation "${nu}/microsoft.windowsappsdk.foundation/1.8.260709000")
 add_executable(TaskViewX.Settings WIN32 settings.cpp taskviewx.rc)
+# Share installer version with the manual release checker.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/setup.iss" TVX_VERSION_LINE REGEX "^AppVersion=[0-9]+[.][0-9]+[.][0-9]+$")
+string(REPLACE "AppVersion=" "" TASKVIEWX_VERSION "${TVX_VERSION_LINE}")
+if(NOT TASKVIEWX_VERSION)
+  message(FATAL_ERROR "TaskViewX installer version missing")
+endif()
+# The current installer is explicitly a Preview. Change this when shipping a stable channel.
+set(TASKVIEWX_PREVIEW true)
+configure_file(release_version.hpp.in "${CMAKE_CURRENT_BINARY_DIR}/release_version.hpp" @ONLY)
+target_include_directories(TaskViewX.Settings PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(TaskViewX.Settings SYSTEM PRIVATE "${CMAKE_BINARY_DIR}/generated" "${foundation}/include")
 target_compile_options(TaskViewX.Settings PRIVATE /bigobj)
-target_link_libraries(TaskViewX.Settings PRIVATE "${foundation}/lib/native/x64/Microsoft.WindowsAppRuntime.Bootstrap.lib" comdlg32 shlwapi)
+target_link_libraries(TaskViewX.Settings PRIVATE "${foundation}/lib/native/x64/Microsoft.WindowsAppRuntime.Bootstrap.lib" comdlg32 shlwapi winhttp)
 add_custom_command(TARGET TaskViewX.Settings POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${foundation}/runtimes/win-x64/native/Microsoft.WindowsAppRuntime.Bootstrap.dll" "$<TARGET_FILE_DIR:TaskViewX.Settings>")
 
 add_executable(MotionTest motion_test.cpp)
@@ -40,3 +50,9 @@ target_link_libraries(FluentMotion PUBLIC "${foundation}/lib/native/x64/Microsof
 foreach(client TaskViewX MotionTest DesktopClickTest)
   target_link_libraries(${client} PRIVATE FluentMotion Genie)
 endforeach()
+
+add_executable(UpdateTest update_test.cpp)
+target_include_directories(UpdateTest PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_BINARY_DIR}/generated")
+target_link_libraries(UpdateTest PRIVATE winhttp)
+add_test(NAME UpdateLogic COMMAND UpdateTest)
+add_test(NAME WindowHandoff COMMAND TaskViewX --test-handoff)
