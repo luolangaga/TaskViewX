@@ -48,7 +48,7 @@ bool launching = false;
 void renderLaunch(float dt) {
     launchTime += std::min(dt, .04f);
     auto &q = *shown[selected];
-    if (launchTime >= .165f || !IsWindow(q.hwnd)) {
+    if (launchTime >= .165f || !selectionPresented(q.hwnd, GetForegroundWindow())) {
         hide();
         return;
     }
@@ -230,6 +230,12 @@ void finishQuick(bool commit) {
                 last = Clock::now();
                 activate = nullptr;
                 focusTarget(target);
+                if (!selectionPresented(target, GetForegroundWindow())) {
+                    // Let the real restore complete without animating a cached
+                    // picture into the old foreground. Never re-dispatch on hide.
+                    hide();
+                    return;
+                }
                 queue();
                 return;
             }

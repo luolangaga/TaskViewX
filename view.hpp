@@ -2,6 +2,7 @@
 #include "gpu.hpp"
 #include <dxgi1_3.h>
 #include "focus.hpp"
+#include "activation_guard.hpp"
 #include "touch.hpp"
 #include <chrono>
 #include <memory>
@@ -121,7 +122,7 @@ struct Overview {
     bool prepared = false;
     ULONGLONG quickReuseUntil = 0;
     bool visible = false, alt = false, dragging = false, queued = false;
-    HWND activate{};
+    HWND activate{}, dispatchedSelection{};
     Clock::time_point last;
     MONITORINFO monitor{sizeof monitor};
     Box wallpaperArea() const {
@@ -806,8 +807,16 @@ struct Overview {
         commitForeground = GetForegroundWindow();
         // Transfer an actual click while this window still owns the foreground.
         // Keep the live DWM preview on top for the remainder of its transition.
-        if (activate && IsWindowEnabled(activate))
+        dispatchedSelection = activate;
+        if (activate) {
             focusTarget(activate);
+            // Don't animate an apparent success while a slow/minimized app is
+            // still restoring or Windows has rejected a foreground request.
+            if (!selectionPresented(activate, GetForegroundWindow())) {
+                activate = nullptr;
+                exitDuration = 0;
+            }
+        }
         if (activate && exitDuration && exitStart > .6f) {
             auto q = shown[selected];
             RECT r{};
@@ -968,24 +977,12 @@ struct Overview {
     }
     void focusTarget(HWND target) {
         cancelFocus();
-        if (!target || !IsWindowVisible(target))
+        target = selectionRecipient(target);
+        if (!target)
             return;
-        DWORD pid{};
-        if (!GetWindowThreadProcessId(target, &pid))
-            return;
-        if (!IsWindowEnabled(target)) {
-            HWND popup = GetLastActivePopup(target);
-            DWORD popupPid{};
-            GetWindowThreadProcessId(popup, &popupPid);
-            if (!popup || popupPid != pid ||
-                GetAncestor(popup, GA_ROOTOWNER) != GetAncestor(target, GA_ROOTOWNER) ||
-                !IsWindowEnabled(popup) || !IsWindowVisible(popup))
-                return;
-            target = popup;
-        }
         previousForeground = GetForegroundWindow();
         focusThread = GetWindowThreadProcessId(target, &focusPid);
-        if (!focusThread || focusPid != pid)
+        if (!focusThread)
             return;
         LASTINPUTINFO info{sizeof info};
         GetLastInputInfo(&info);
@@ -1019,7 +1016,7 @@ struct Overview {
             backdrop(w, 0);
         previousMaterial = 0;
         auto fgNow = GetForegroundWindow();
-        if (activate && destination == GUID_NULL && desktopGoal < 0 &&
+        if (activate && activate != dispatchedSelection && destination == GUID_NULL && desktopGoal < 0 &&
             (!commitForeground || !fgNow || fgNow == commitForeground || fgNow == activate || fgNow == w)) {
             auto it = std::find_if(shown.begin(), shown.end(), [&](auto q) { return q->hwnd == activate; });
             DWORD pid{};
@@ -1030,6 +1027,7 @@ struct Overview {
             else if (returning && thread)
                 focusTarget(activate);
         }
+        dispatchedSelection = nullptr;
         commitForeground = nullptr;
         if (destination != GUID_NULL && beginDesktopSlide(destination)) {
             KillTimer(w, 42);
@@ -1296,6 +1294,13 @@ struct Overview {
         bool active = false;
         animateDismissal(dt);
         if (closing) {
+            if (activate && !selectionPresented(activate, GetForegroundWindow())) {
+                // A newer user choice wins, even during the last animation frame.
+                cancelFocus();
+                activate = nullptr;
+                hide();
+                return;
+            }
             exitTime += std::min(.04f, dt);
             if (exitTime >= exitDuration || exitStart <= .004f) {
                 hide();

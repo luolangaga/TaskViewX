@@ -166,7 +166,6 @@ bool taskbarPoint(POINT pt) {
 }
 LRESULT CALLBACK mouseHook(int code, WPARAM msg, LPARAM data) {
     static bool caught = false;
-    static DockTarget restoring{};
     static CaptionPress caption{};
     if (code == HC_ACTION && enabled) {
         if (msg == WM_LBUTTONUP && caption.window) {
@@ -175,21 +174,12 @@ LRESULT CALLBACK mouseHook(int code, WPARAM msg, LPARAM data) {
             caption = {};
             return 1;
         }
-        if (msg == WM_LBUTTONUP && restoring.window) {
-            auto target = restoring;
-            restoring = {};
-            auto pt = reinterpret_cast<MSLLHOOKSTRUCT *>(data)->pt;
-            if (target.valid() && PtInRect(&target.button, pt) && IsIconic(target.window))
-                PostMessage(host, dockRestore, (WPARAM)target.window, MAKELPARAM(pt.x, pt.y));
-            return 1;
-        }
         if (msg == WM_LBUTTONUP && caught) {
             caught = false;
             return 1;
         }
         if (msg == WM_LBUTTONDOWN) {
             caught = false;
-            restoring = {};
             caption = {};
             auto list = buttons.load();
             if (list)
@@ -202,12 +192,7 @@ LRESULT CALLBACK mouseHook(int code, WPARAM msg, LPARAM data) {
                 auto pt = reinterpret_cast<MSLLHOOKSTRUCT *>(data)->pt;
                 if (!held(VK_CONTROL) && !held(VK_SHIFT) && !held(VK_MENU) && !held(VK_LWIN) &&
                     !held(VK_RWIN)) {
-                    DockTarget candidate{};
-                    if (dockLookup(nullptr, pt, candidate) &&
-                        genie::cached(candidate.window, candidate.pid, candidate.tid)) {
-                        restoring = candidate;
-                        return 1;
-                    }
+                    // Taskbar activation/restoration must remain one native Explorer click.
                     HWND fg = GetForegroundWindow();
                     CaptionPress control{};
                     if (control.identify(fg, pt) && PostMessage(host, beginCaptionPress, (WPARAM)fg, 0)) {
@@ -217,7 +202,9 @@ LRESULT CALLBACK mouseHook(int code, WPARAM msg, LPARAM data) {
                     // Both halves of a minimize click go to Explorer. Only observe the
                     // press here and wait for the actual iconic transition in tick().
                 }
-                PostMessage(host, minimizePress, 0, MAKELPARAM(pt.x, pt.y));
+                HWND observed = GetForegroundWindow();
+                if (observed && !IsIconic(observed))
+                    PostMessage(host, minimizePress, WPARAM(observed), MAKELPARAM(pt.x, pt.y));
             }
             // Leave the original click intact. Explorer owns the target and the foreground.
             if (opened || IsWindowVisible(host))
@@ -552,29 +539,19 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 DockTarget dock{};
                 dockLookup(h, {}, dock);
                 ++minimizeMotion.matches;
-                minimizeMotion.begin(w, h, frame, dock, false, false, true);
+                minimizeMotion.begin(w, h, frame, dock, false, true);
             }
             return 0;
         }
         case finishCaptionPress:
             if (b)
                 minimizeMotion.commitMinimize(HWND(a));
-            else if (minimizeMotion.source == HWND(a) && !minimizeMotion.expanding && !minimizeMotion.playing)
+            else if (minimizeMotion.source == HWND(a) && !minimizeMotion.playing)
                 minimizeMotion.reset();
             return 0;
-        case dockRestore: {
-            DockTarget target{};
-            POINT pt{GET_X_LPARAM(b), GET_Y_LPARAM(b)};
-            if (dockLookup(HWND(a), pt, target) && target.single && PtInRect(&target.button, pt) &&
-                IsIconic(target.window)) {
-                if (!animateMinimize || v.visible || menuActive || !minimizeMotion.expand(w, target))
-                    v.focusTarget(target.window);
-            }
-            return 0;
-        }
         case minimizePress:
             if (animateMinimize && !v.visible && !menuActive)
-                minimizeMotion.prepare(w, {GET_X_LPARAM(b), GET_Y_LPARAM(b)});
+                minimizeMotion.prepare(w, HWND(a), {GET_X_LPARAM(b), GET_Y_LPARAM(b)});
             return 0;
         case WM_APP + 124:
             switch (a) {
@@ -621,7 +598,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             case 31:
                 return minimizeMotion.mapped;
             case 32:
-                return minimizeMotion.expansions;
+                return 0; // Restore is native; retained diagnostic slot.
             case 33:
                 return minimizeMotion.maxGap;
             case 34:
@@ -1303,7 +1280,9 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b) {
     }
     return DefWindowProc(w, msg, a, b);
 }
+#include "handoff_selftest.hpp"
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int) {
+    if (!wcscmp(args, L"--test-handoff")) return handoffFixture();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     if (wcsstr(args, L"--guard") == args)

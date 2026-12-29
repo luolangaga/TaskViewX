@@ -54,19 +54,17 @@ constexpr UINT_PTR minimizeTimer = 152;
 struct MinimizeMotion {
     HWND owner{}, source{}, overlay{};
     DWORD pid{}, tid{};
-    bool curved{}, primed{}, trayPress{};
-    HWND initialFocus{};
-    ULONGLONG pendingMinimize{};
+    bool curved{}, trayPress{};
     unsigned captures{}, misses{}, reused{};
     bool fresh{}, awaitCaptionUp{};
     void commitMinimize(HWND window) {
         awaitCaptionUp = false;
         if (!window || GetForegroundWindow() != window || IsIconic(window))
             return;
-        if (source == window && !playing && sameWindow() && curved) {
-            pendingMinimize = GetTickCount64() + 110;
-            tick();
-        } else
+        // Consume the verified caption command exactly once, never from cleanup.
+        if (source != window || playing || !sameWindow() || !curved || !armWithFrame())
+            reset();
+        if (GetForegroundWindow() == window && !IsIconic(window))
             PostMessage(window, WM_SYSCOMMAND, SC_MINIMIZE, 0);
     }
     bool horizontal{}, reverse{};
@@ -75,8 +73,8 @@ struct MinimizeMotion {
     POINT anchor{}, origin{};
     ULONGLONG deadline{}, released{};
     Clock::time_point start{};
-    bool armed{}, playing{}, expanding{}, handing{}, mapped{};
-    unsigned expansions{}, maxGap{}, lastMs{}, lastX{}, lastY{};
+    bool armed{}, playing{}, mapped{};
+    unsigned maxGap{}, lastMs{}, lastX{}, lastY{};
     float elapsed{};
     Clock::time_point previous{};
     HANDLE clockStop{};
@@ -131,22 +129,17 @@ struct MinimizeMotion {
     }
     void reset() {
         stopClock();
-        if (pendingMinimize && sameWindow() && GetForegroundWindow() == source && !IsIconic(source))
-            PostMessage(source, WM_SYSCOMMAND, SC_MINIMIZE, 0);
-        pendingMinimize = 0;
-        if (expanding && !handing && sameWindow() && IsIconic(source))
-            ShowWindowAsync(source, SW_RESTORE);
-
+        // Cancellation and teardown never change the source window state.
         restore();
         if (owner)
             KillTimer(owner, minimizeTimer);
         if (curved) {
-            genie::clear(fresh && !expanding && sameWindow() && IsIconic(source));
+            genie::clear(false);
             curved = false;
         }
         if (overlay)
             DestroyWindow(overlay);
-        primed = expanding = handing = false;
+        fresh = awaitCaptionUp = trayPress = false;
         owner = source = overlay = nullptr;
         playing = false;
         released = 0;
@@ -158,8 +151,10 @@ struct MinimizeMotion {
             return MA_NOACTIVATE;
         return DefWindowProc(w, m, a, b);
     }
-    void prepare(HWND hostWindow, POINT pt) {
-        auto fg = GetForegroundWindow();
+    void prepare(HWND hostWindow, HWND fg, POINT pt) {
+        // A queued press may run after Explorer has already switched apps.
+        if (!fg || GetForegroundWindow() != fg || IsIconic(fg))
+            return;
         DockTarget button{};
         RECT active{};
         if (fg && dockLookup(fg, pt, button) && button.single && PtInRect(&button.button, pt) &&
@@ -168,12 +163,12 @@ struct MinimizeMotion {
             if (dockFlyout(button))
                 return;
             ++matches;
-            begin(hostWindow, fg, active, button, false, true);
+            begin(hostWindow, fg, active, button, true);
             return;
         }
         HWND h = GetAncestor(WindowFromPoint(pt), GA_ROOT);
         RECT r{};
-        if (!h || IsIconic(h) || !(GetWindowLong(h, GWL_STYLE) & WS_MINIMIZEBOX) || !GetWindowRect(h, &r) ||
+        if (h != fg || IsIconic(h) || !(GetWindowLong(h, GWL_STYLE) & WS_MINIMIZEBOX) || !GetWindowRect(h, &r) ||
             !PtInRect(&r, pt) || pt.y - r.top > MulDiv(88, GetDpiForWindow(h), 96))
             return;
         // A cross-process WM_NCHITTEST can disagree with DWM at mixed scaling.
@@ -216,46 +211,9 @@ struct MinimizeMotion {
         ++matches;
         DockTarget dock{};
         dockLookup(h, {}, dock);
-        begin(hostWindow, h, r, dock, false);
+        begin(hostWindow, h, r, dock);
     }
-    struct SavedFrame {
-        HWND window;
-        DWORD pid, tid;
-        RECT rect, work, normal;
-    };
-    std::vector<SavedFrame> saved;
-    void remember() {
-        WINDOWPLACEMENT placement{sizeof placement};
-        MONITORINFO mi{sizeof mi};
-        if (!GetWindowPlacement(source, &placement) ||
-            !GetMonitorInfo(MonitorFromWindow(source, MONITOR_DEFAULTTONEAREST), &mi))
-            return;
-        std::erase_if(saved, [&](auto &entry) { return entry.window == source || !IsWindow(entry.window); });
-        RECT r = bounds;
-        OffsetRect(&r, origin.x, origin.y);
-        saved.push_back({source, pid, tid, r, mi.rcWork, placement.rcNormalPosition});
-    }
-    bool expand(HWND hostWindow, const DockTarget &target) {
-        HWND h = target.window;
-        WINDOWPLACEMENT placement{sizeof placement};
-        if (!target.valid() || !IsIconic(h) || IsHungAppWindow(h) || !GetWindowPlacement(h, &placement))
-            return false;
-        RECT r = placement.rcNormalPosition;
-        MONITORINFO mi{sizeof mi};
-        if (!GetMonitorInfo(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi))
-            return false;
-        OffsetRect(&r, mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top);
-        if (placement.flags & WPF_RESTORETOMAXIMIZED)
-            r = mi.rcWork;
-        for (auto &old : saved)
-            if (old.window == h && old.pid == target.pid && old.tid == target.tid &&
-                EqualRect(&mi.rcWork, &old.work) && EqualRect(&placement.rcNormalPosition, &old.normal))
-                r = old.rect;
-        if (IsRectEmpty(&r))
-            return false;
-        return begin(hostWindow, h, r, target, true);
-    }
-    bool begin(HWND hostWindow, HWND h, RECT r, const DockTarget &dock, bool open, bool fromTray = false,
+    bool begin(HWND hostWindow, HWND h, RECT r, const DockTarget &dock, bool fromTray = false,
                bool deferredCaption = false) {
         BOOL effects = TRUE;
         ANIMATIONINFO animation{sizeof animation};
@@ -339,8 +297,8 @@ struct MinimizeMotion {
         source = h;
         tid = GetWindowThreadProcessId(h, &pid);
         if (!overlay || !tid || horizontal || reverse || !SetTimer(owner, minimizeTimer, 10, nullptr) ||
-            (!open && !trayPress && !deferredCaption && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) ||
-            !sameWindow() || !!IsIconic(h) != open || !genie::prepare(h, overlay, bounds, origin, open)) {
+            (!trayPress && !deferredCaption && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) ||
+            !sameWindow() || IsIconic(h) || !genie::prepare(h, overlay, bounds, origin, false)) {
             reset();
             return false;
         }
@@ -348,40 +306,26 @@ struct MinimizeMotion {
         duration = option(L"General", L"MinimizeMs", 320, 120, 750);
         lastBandCount = 0;
         deadline = GetTickCount64() + 1500;
-        initialFocus = GetForegroundWindow();
-        expanding = open;
-        if (open) {
-            if (!armWithFrame(true)) {
-                reset();
-                return false;
-            }
-            ++expansions;
-            tick();
-        } else {
-            armWithFrame(false);
-        }
+        armWithFrame();
         return true;
     }
     // Leave DWM untouched until both the image and the first rendered frame exist.
-    bool armWithFrame(bool open) {
+    bool armWithFrame() {
         if (armed)
             return true;
-        if (!sameWindow() || !!IsIconic(source) != open || !genie::ready() ||
-            !genie::draw(open ? 1.f : 0.f, anchor, 24.f * GetDpiForWindow(overlay) / 96.f))
+        if (!sameWindow() || IsIconic(source) || !genie::ready() ||
+            !genie::draw(0.f, anchor, 24.f * GetDpiForWindow(overlay) / 96.f))
             return false;
-        if (!open && IsIconic(source))
+        if (IsIconic(source))
             return false;
         BOOL on = TRUE;
         if (FAILED(DwmSetWindowAttribute(source, DWMWA_TRANSITIONS_FORCEDISABLED, &on, sizeof on)))
             return false;
         armed = true;
-        if (!open) {
-            fresh = true;
-            ++captures;
-            if (trayPress && GetForegroundWindow() == source)
-                primed = SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0,
-                                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        }
+        fresh = true;
+        ++captures;
+        // Do not present a stale snapshot on mouse-down. Explorer owns the click
+        // and the live application stays visible until IsIconic actually flips.
         return true;
     }
     void tick() {
@@ -390,46 +334,8 @@ struct MinimizeMotion {
             reset();
             return;
         }
-        if (handing) {
-            if (GetTickCount64() >= deadline || (!IsIconic(source) && GetTickCount64() >= released)) {
-                ++completed;
-                reset();
-            }
-            return;
-        }
-        if (!playing && !expanding) {
-            bool got = armWithFrame(false);
-            if (pendingMinimize) {
-                if (GetForegroundWindow() != source || IsIconic(source)) {
-                    pendingMinimize = 0;
-                    reset();
-                    return;
-                }
-                if (!got && GetTickCount64() < pendingMinimize)
-                    return;
-                pendingMinimize = 0;
-                released = GetTickCount64();
-                if (!got) {
-                    ++misses;
-                    HWND target = source;
-                    reset();
-                    PostMessage(target, WM_SYSCOMMAND, SC_MINIMIZE, 0);
-                    return;
-                }
-                if (!PostMessage(source, WM_SYSCOMMAND, SC_MINIMIZE, 0)) {
-                    reset();
-                    return;
-                }
-            }
-            if (!got && IsIconic(source)) {
-                ++misses;
-                reset();
-                return;
-            }
-        }
-        const HWND foreground = GetForegroundWindow();
-        if (expanding && foreground && foreground != initialFocus && foreground != source) {
-            expanding = false;
+        if (!playing && !armWithFrame() && IsIconic(source)) {
+            ++misses;
             reset();
             return;
         }
@@ -442,14 +348,7 @@ struct MinimizeMotion {
             return;
         }
         if (!playing) {
-            if (!expanding) {
-                restore();
-                if (fresh) {
-                    genie::remember();
-                    fresh = false;
-                }
-                remember();
-            }
+            restore();
             playing = true;
             ++starts;
             frames = 0;
@@ -467,27 +366,19 @@ struct MinimizeMotion {
         elapsed += std::min(dt, 28.f);
         lastMs = unsigned(std::chrono::duration<float, std::milli>(now - start).count());
         float t = std::min(1.f, elapsed / duration);
-        if (t >= 1 && !expanding) {
+        if (t >= 1) {
             ++completed;
             reset();
             return;
         }
-        if (expanding)
-            t = 1 - t;
         if (!genie::draw(t, anchor, 24.f * GetDpiForWindow(overlay) / 96.f)) {
             reset();
             return;
         }
-        if (!frames && !primed)
+        if (!frames)
             SetWindowPos(overlay, HWND_TOPMOST, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         ++frames;
-        if (expanding && t <= 0) {
-            handing = true;
-            released = GetTickCount64() + 32;
-            deadline = released + 220;
-            ShowWindowAsync(source, SW_RESTORE);
-            SetForegroundWindow(source);
-        }
+
     }
 };

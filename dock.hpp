@@ -21,7 +21,6 @@ struct DockSnapshot {
 inline std::atomic<std::shared_ptr<DockSnapshot>> dockSnapshot;
 inline std::atomic<bool> animateMinimize{};
 inline HANDLE dockWake{};
-inline constexpr UINT dockRestore = WM_APP + 156;
 // Explorer owns an open hover flyout. Consuming its click leaves the old
 // thumbnail crop on screen while the source changes from iconic to restored.
 inline bool dockFlyout(const DockTarget &button) {
