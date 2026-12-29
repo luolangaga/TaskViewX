@@ -80,3 +80,17 @@ Tab / Shift + Tab 顺序切换，方向键按窗口在屏幕上的位置移动�
 MotionTest.exe 在两种视图中回放合成的触点位移，校验半程停住和反向时的预览几何位置。它不能代替物理触控板测试。
 
 Probe 默认只查询桌面和设备并拦截自己的测试 Tab。--temporary 会创建、命名并删除一个临时桌面。Check --listen 只统计 120 秒触点数量。TaskViewX.exe --test 会发出两组真实系统快捷键输入，--trial 会执行 65 秒手势接管并恢复，--bench 会在前台进行约 13 秒的展开收起测试。测试时请先保存工作，关闭其他 TaskViewX 实例。应用诊断输出在 %LOCALAPPDATA%\TaskViewX\last-test.txt。详见 COMPATIBILITY.md 和 PERFORMANCE.md。
+
+## GitCode 镜像发布
+
+TaskViewX 使用与图吧工具箱同样的 GitHub Actions + GitCode Release API 同步机制。GitHub 是唯一发布源，GitCode 是下载镜像。仓库已有单向 Pull mirror；同步脚本会先检查 main 和 tag，落后时仅允许普通快进推送，绝不强推或删除分支/标签。
+
+一次性配置（任务专用的 GitCode 凭据）：
+
+1. 在 [GitCode 设置](https://gitcode.com/setting/token) 创建具备本仓库正常 Release 写入权限的访问令牌。如果所选权限还允许源码写入，脚本可在 Pull 镜像尚未完成时执行非强推的源码同步。
+2. 仅在 [TaskViewX GitHub Actions Secrets](https://github.com/luolangaga/TaskViewX/settings/secrets/actions) 新建名为 GITCODE_ACCESS_TOKEN 的 Repository secret。不要把令牌放到 README、源文件、命令行参数、聊天或 Release 说明里。
+3. 打开 [Sync Release to GitCode](https://github.com/luolangaga/TaskViewX/actions/workflows/sync-to-gitcode.yml)，选择 main 分支、Run workflow，输入已经发布的版本标签（例如 v0.12.1）。以后 GitHub Release 的发布和编辑会自动触发；手动重试也可补发。若由其他 Actions 使用默认 GITHUB_TOKEN 创建 Release，GitHub 的递归触发限制可能阻止事件，请使用同一手动工作流补发。
+
+Release 的正式/预发布标记由 GitHub 实际元数据自动确定，不需要另选。仅允许同版本的 x64 安装器、完整源码 ZIP、SHA256 清单三个公开附件；脚本先下载、对照服务端 SHA256 与发布清单，之后才修改 GitCode。已匹配的附件不重复上传；不同哈希、额外附件或冲突标签会失败退出，不覆盖或删除。若旧正式版并不是当前正式版最新版本，且 GitCode 没有同版普通发行，禁止自动补发将其误设为最新。GitCode API 不提供公开草稿参数；首轮上传未齐时标记同步中，下载安装器最后上传，完成后恢复原发布说明。
+
+若缺少 Secret、权限不足或镜像冲突，Actions 明确报错；不要换仓库或强推。当前 GitCode 发行版 API、预签名上传策略参见 [官方文档](https://docs.gitcode.com/docs/apis/)。
