@@ -19,6 +19,7 @@ std::vector<Recall> transition;
 GUID returnId{};
 bool returning = false, restoreMode = false;
 Spring retreat{};
+float retreatOrigin = 0;
 int handoff = 0;
 Clock::time_point handoffTime{};
 int settledSamples = 0;
@@ -138,6 +139,7 @@ bool startReturn(bool up) {
     visible = dragging = returning = true;
     gesture = 1;
     retreat = {};
+    retreatOrigin = 0;
     handoff = 0;
     settledSamples = 0;
     activate = nullptr;
@@ -149,7 +151,7 @@ void returnMotion(float d, float speed, bool end, bool once) {
     if (!dragging)
         return;
     float direction = restoreMode ? 1.f : -1.f;
-    float pos = std::clamp(direction * d, 0.f, 1.f);
+    float pos = std::clamp(retreatOrigin + direction * d, 0.f, 1.f);
     if (!once)
         retreat.p = pos;
     if (once || end) {
@@ -309,6 +311,13 @@ void verticalInput(float delta, float speed, bool end, bool once, VerticalMotion
         int action = gate.swipe(delta, end);
         if (!action)
             return;
+        if (returning && !dragging && handoff == 0) {
+            retreat.target = (action > 0) == restoreMode ? 1.f : 0.f;
+            retreat.v = 0;
+            last = Clock::now();
+            queue();
+            return;
+        }
         if (!visible && startReturn(action > 0)) {
             returnMotion(delta, speed, true, true);
             return;
@@ -322,6 +331,13 @@ void verticalInput(float delta, float speed, bool end, bool once, VerticalMotion
     if (!visible && !end)
         startReturn(delta > 0);
     if (returning) {
+        // A new contact sequence can arrive while the previous spring settles.
+        // Re-grab at the rendered position until native handoff has started.
+        if (!end && !dragging && handoff == 0) {
+            retreatOrigin = retreat.p;
+            retreat.v = 0;
+            dragging = true;
+        }
         returnMotion(delta, speed, end, false);
         return;
     }

@@ -58,6 +58,24 @@ inline int handoffFixture() {
             (!selectionPresented(target.h, GetForegroundWindow()) && (view.activate || view.exitDuration))) return 78;
         view.hide(); pump();
         if (IsIconic(target.h) || view.dispatchedSelection || view.visible) return 79;
+
+        // Interrupt an in-flight four-finger Show Desktop transition. New
+        // contacts begin at the rendered displacement, not the old origin.
+        VerticalMotion gate;
+        view.visible = view.returning = true;
+        view.restoreMode = view.dragging = false;
+        view.handoff = 0; view.retreat = {.65f, 0.f, 1.f};
+        view.verticalInput(.15f, 0.f, false, false, gate);
+        if (!view.dragging || fabs(view.retreat.p - .50f) > .001f) return 81;
+        view.verticalInput(.6f, 0.f, true, false, gate);
+        if (view.dragging || view.retreat.target != 0.f) return 82;
+        view.retreat = {.65f, 0.f, 1.f};
+        view.verticalInput(.7f, 0.f, false, true, gate);
+        if (view.retreat.target != 0.f || view.retreat.p != .65f) return 83;
+        view.verticalInput(.7f, 0.f, true, true, gate);
+        view.verticalInput(-.7f, 0.f, false, true, gate);
+        if (view.retreat.target != 1.f) return 84;
+        view.visible = view.returning = view.queued = false;
         return 0;
     }();
     if (!SetThreadDesktop(original)) return 80;

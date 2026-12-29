@@ -270,6 +270,29 @@ int main(int argc, char **argv) {
             return 32;
         puts("reverse down before release cancels PASS");
         for (bool once : {false, true}) {
+            v.shown.clear();
+            v.items.clear();
+            v.prepared = true;
+            v.verticalInput(.7f, 0, false, once, gate);
+            v.verticalInput(.7f, 0, true, once, gate);
+            pump();
+            if (!v.visible || !IsWindowVisible(v.w) || !v.shown.empty() || v.progress.p < .99f)
+                return 142;
+            v.hide();
+        }
+        puts("empty desktop opens overview in both modes PASS");
+        isolate();
+        v.verticalInput(-.65f, 0, false, false, gate);
+        v.verticalInput(-.65f, 0, true, false, gate);
+        v.verticalInput(.15f, 0, false, false, gate);
+        if (!v.dragging || fabs(v.retreat.p - .5f) > .001f)
+            return 143;
+        v.verticalInput(.6f, 0, true, false, gate);
+        pump();
+        if (v.visible || IsIconic(front) || IsIconic(back))
+            return 144;
+        puts("interrupt settling show desktop with swipe up PASS");
+        for (bool once : {false, true}) {
             isolate();
             v.verticalInput(-.65f, 0, false, once, gate);
             v.verticalInput(-.65f, 0, true, once, gate);

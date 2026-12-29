@@ -107,12 +107,12 @@ struct Gesture {
                 return;
             }
         }
-        // Lock a horizontal gesture to the initial finger count. A changed centroid
-        // is not motion: anchor the next delta at the last reported displacement.
-        if (axis == 3 && n >= fingers - 1) {
+        // Keep the locked axis when a finger lifts. Rebase the changed centroid
+        // without treating its jump as displacement or release velocity.
+        if ((axis == 1 || axis == 3) && n >= fingers - 1 && (ids & mask)) {
             if (n != contacts || ids != mask) {
-                x = px + last * distance;
-                y = py;
+                x = px + (axis == 3 ? last * distance : 0.f);
+                y = py + (axis == 1 ? last * distance : 0.f);
                 contacts = n;
                 ids = mask;
                 t = now;

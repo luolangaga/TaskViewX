@@ -65,6 +65,24 @@ int main(int argc, char **argv) {
             return 4;
     }
     printf("pause reverse release spring PASS\n");
+    Gesture vertical;
+    int releases = 0;
+    float travel = 0;
+    auto track = [&](int axis, float pos, float, bool end) {
+        if (axis != 1)
+            abort();
+        travel = pos;
+        releases += end;
+    };
+    vertical.feed(3, .4f, .7f, 7, 1, .25f, track);
+    vertical.feed(3, .4f, .65f, 7, 16, .25f, track);
+    vertical.feed(2, .7f, .5f, 3, 22, .25f, track);
+    vertical.feed(3, .4f, .62f, 7, 30, .25f, track);
+    vertical.feed(3, .4f, .47f, 7, 48, .25f, track);
+    vertical.feed(0, 0, 0, 0, 55, .25f, track);
+    if (releases != 1 || fabs(travel - .8f) > .001f)
+        return 81;
+    puts("vertical contact dropout PASS");
     Gesture native;
     int received = 0;
     auto observe = [&](int, float, float, bool) { ++received; };
